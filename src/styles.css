@@ -11,3 +11,4 @@
 
 
 
+.sync-status{display:flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:9px;padding:6px 8px;background:#fff;font-size:11px;white-space:nowrap}.sync-status span{display:flex;align-items:center;gap:5px}.sync-status svg{width:14px;height:14px}.sync-status.ready{color:#0b2f7a}.sync-status.pending{color:#b05a12;background:#fff8ef;border-color:#f2c89f}.sync-status.offline{color:#8b3a32;background:#fff3f1;border-color:#efc4bd}.sync-status button{border:0;background:transparent;color:inherit;padding:2px;display:grid;place-items:center}.sync-status button:disabled{opacity:.45}

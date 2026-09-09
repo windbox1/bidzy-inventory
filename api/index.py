@@ -1,4 +1,7 @@
+import json
 import os
+import urllib.error
+import urllib.request
 from pathlib import Path
 from uuid import uuid4
 from datetime import datetime, timedelta, timezone
@@ -12,7 +15,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from jose import JWTError, jwt
 from pydantic import BaseModel, Field
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, create_engine, func, inspect, select, text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text, create_engine, func, inspect, select, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 default_database_url="sqlite:////tmp/bidzy-demo.db" if os.getenv("VERCEL") else "sqlite:///./novastock.db"
@@ -113,6 +116,19 @@ class AuditLog(Base):
     action:Mapped[str]=mapped_column(String(80))
     detail:Mapped[str]=mapped_column(String(255))
     created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
+class SyncOutbox(Base):
+    __tablename__="sync_outbox"
+    id:Mapped[str]=mapped_column(String(36),primary_key=True,default=lambda:str(uuid4()))
+    event_type:Mapped[str]=mapped_column(String(60),index=True)
+    entity_id:Mapped[str]=mapped_column(String(80),index=True)
+    branch_id:Mapped[int|None]=mapped_column(ForeignKey("branches.id"),nullable=True,index=True)
+    user_id:Mapped[int]=mapped_column(ForeignKey("users.id"),index=True)
+    payload:Mapped[str]=mapped_column(Text)
+    status:Mapped[str]=mapped_column(String(20),default="pending",index=True)
+    attempts:Mapped[int]=mapped_column(Integer,default=0)
+    last_error:Mapped[str]=mapped_column(String(255),default="")
+    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
+    synced_at:Mapped[datetime|None]=mapped_column(DateTime,nullable=True)
 class CompanySettings(Base):
     __tablename__="company_settings"
     id:Mapped[int]=mapped_column(primary_key=True,default=1)
@@ -203,6 +219,8 @@ async def save_image(upload:UploadFile,prefix:str)->str:
     suffix={"image/jpeg":".jpg","image/png":".png","image/webp":".webp"}[upload.content_type]
     filename=f"{prefix}-{uuid4().hex}{suffix}";(UPLOAD_DIR/filename).write_bytes(data);return f"/uploads/{filename}"
 def audit(db:Session,user_id:int,action:str,detail:str): db.add(AuditLog(user_id=user_id,action=action,detail=detail))
+def queue_sync(db:Session,event_type:str,entity_id:str,branch_id:int|None,user_id:int,payload:dict):
+    db.add(SyncOutbox(event_type=event_type,entity_id=entity_id,branch_id=branch_id,user_id=user_id,payload=json.dumps(payload,default=str,separators=(",",":"))))
 
 class LoginIn(BaseModel): email:str; password:str
 class ProfileIn(BaseModel): name:str=Field(min_length=2,max_length=100)
@@ -315,7 +333,7 @@ def create_product(data:ProductIn,owner:User=Depends(manager_or_admin),db:Sessio
     if db.scalar(select(Product).where(Product.sku==data.sku.upper())): raise HTTPException(status_code=409,detail="SKU already exists")
     values=data.model_dump();values["sku"]=data.sku.upper();values["branch_id"]=owner.branch_id if owner.role=="manager" else data.branch_id
     if not values["branch_id"] or not db.get(Branch,values["branch_id"]): raise HTTPException(status_code=400,detail="Select a valid branch")
-    product=Product(**values);db.add(product);audit(db,owner.id,"product_created",product.sku);db.commit();db.refresh(product)
+    product=Product(**values);db.add(product);db.flush();branch=db.get(Branch,product.branch_id);queue_sync(db,"product.created",str(product.id),product.branch_id,owner.id,{"product_id":product.id,"name":product.name,"sku":product.sku,"category":product.category,"branch":branch.name if branch else "Unassigned","stock":product.stock,"reorder_level":product.reorder_level,"cost_price":product.cost_price,"selling_price":product.selling_price,"created_by":owner.name});audit(db,owner.id,"product_created",product.sku);db.commit();db.refresh(product)
     return {"id":product.id,"name":product.name,"sku":product.sku,"category":product.category,"branch_id":product.branch_id,"stock":product.stock,"reorder_level":product.reorder_level,"cost_price":product.cost_price,"selling_price":product.selling_price}
 @app.put("/api/products/{product_id}")
 def update_product(product_id:int,data:ProductIn,owner:User=Depends(admin),db:Session=Depends(get_db)):
@@ -353,6 +371,9 @@ def create_sale(data:SaleIn,user:User=Depends(current_user),db:Session=Depends(g
     db.add(sale);db.flush()
     for product,item in lines:
         product.stock-=item.quantity;db.add(SaleItem(sale_id=sale.id,product_id=product.id,quantity=item.quantity,unit_price=product.selling_price,unit_cost=product.cost_price))
+    branch=db.get(Branch,sale.branch_id)
+    customer=db.get(Customer,data.customer_id) if data.customer_id else None
+    queue_sync(db,"sale.completed",str(sale.id),sale.branch_id,user.id,{"sale_id":sale.id,"invoice_no":sale.receipt_no,"branch":branch.name if branch else "Unassigned","customer":customer.name if customer else "Walk-in customer","user":user.name,"role":user.role,"subtotal":sale.subtotal,"discount":sale.discount,"total":sale.total,"payment_method":sale.payment_method,"created_at":sale.created_at.isoformat(),"items":[{"product_id":product.id,"sku":product.sku,"name":product.name,"quantity":item.quantity,"unit_price":product.selling_price} for product,item in lines]})
     audit(db,user.id,"sale_completed",f"{sale.receipt_no} total {sale.total}");db.commit();db.refresh(sale)
     return {"id":sale.id,"receipt_no":sale.receipt_no,"total":sale.total,"created_at":sale.created_at}
 @app.get("/api/sales")
@@ -410,6 +431,35 @@ def report(owner:User=Depends(manager_or_admin),db:Session=Depends(get_db)):
     if owner.role=="manager": stmt=stmt.where(Sale.branch_id==owner.branch_id)
     sales=db.scalars(stmt).all()
     return {"date":str(today),"transactions":len(sales),"revenue":sum((s.total for s in sales),Decimal("0")),"discounts":sum((s.discount for s in sales),Decimal("0")),"generated_for":owner.name}
+@app.get("/api/sync/status")
+def sync_status(user:User=Depends(current_user),db:Session=Depends(get_db)):
+    stmt=select(SyncOutbox)
+    if user.role!="admin": stmt=stmt.where(SyncOutbox.branch_id==user.branch_id)
+    rows=db.scalars(stmt).all();pending=[row for row in rows if row.status!="synced"]
+    last_synced=max((row.synced_at for row in rows if row.synced_at),default=None)
+    return {"configured":bool(os.getenv("CLOUD_SYNC_URL") and os.getenv("SYNC_API_KEY")),"device_id":os.getenv("DEVICE_ID","LOCAL-DEVICE"),"pending":len(pending),"failed":sum(1 for row in pending if row.attempts>0),"last_synced":last_synced}
+@app.post("/api/sync/run")
+def run_sync(user:User=Depends(manager_or_admin),db:Session=Depends(get_db)):
+    cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");api_key=os.getenv("SYNC_API_KEY","")
+    if not cloud_url or not api_key: raise HTTPException(status_code=400,detail="Cloud synchronization is not configured yet")
+    stmt=select(SyncOutbox).where(SyncOutbox.status!="synced")
+    if user.role=="manager": stmt=stmt.where(SyncOutbox.branch_id==user.branch_id)
+    rows=db.scalars(stmt.order_by(SyncOutbox.created_at).limit(100)).all()
+    if not rows: return {"ok":True,"synced":0,"pending":0}
+    events=[{"id":row.id,"type":row.event_type,"entity_id":row.entity_id,"branch_id":row.branch_id,"device_id":os.getenv("DEVICE_ID","LOCAL-DEVICE"),"created_at":row.created_at.isoformat(),"payload":json.loads(row.payload)} for row in rows]
+    request_data=urllib.request.Request(f"{cloud_url}/api/sync/push",data=json.dumps({"events":events}).encode(),headers={"Content-Type":"application/json","X-Sync-Key":api_key},method="POST")
+    try:
+        with urllib.request.urlopen(request_data,timeout=20) as response: result=json.loads(response.read().decode())
+    except (urllib.error.URLError,TimeoutError,ValueError) as exc:
+        for row in rows: row.attempts+=1;row.last_error=str(exc)[:255]
+        db.commit();raise HTTPException(status_code=503,detail="Cloud synchronization is temporarily unavailable")
+    accepted=set(result.get("accepted",[]));now=datetime.utcnow()
+    for row in rows:
+        row.attempts+=1
+        if row.id in accepted: row.status="synced";row.synced_at=now;row.last_error=""
+        else: row.last_error="Cloud did not acknowledge this event"
+    db.commit();remaining=db.scalar(select(func.count(SyncOutbox.id)).where(SyncOutbox.status!="synced")) or 0
+    return {"ok":True,"synced":len(accepted),"pending":remaining}
 @app.get("/api/reports/range")
 def range_report(start_date:str,end_date:str,owner:User=Depends(admin),db:Session=Depends(get_db)):
     stmt=select(Sale).where(func.date(Sale.created_at)>=start_date,func.date(Sale.created_at)<=end_date)
