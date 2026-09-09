@@ -1,0 +1,433 @@
+import os
+from pathlib import Path
+from uuid import uuid4
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Literal
+
+import bcrypt
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
+from jose import JWTError, jwt
+from pydantic import BaseModel, Field
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, create_engine, func, inspect, select, text
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
+
+default_database_url="sqlite:////tmp/bidzy-demo.db" if os.getenv("VERCEL") else "sqlite:///./novastock.db"
+DATABASE_URL=os.getenv("DATABASE_URL",default_database_url).replace("postgres://","postgresql+psycopg://",1)
+SECRET=os.getenv("JWT_SECRET","local-development-secret-change-me")
+UPLOAD_DIR=Path("/tmp/bidzy-uploads") if os.getenv("VERCEL") else Path(__file__).resolve().parent.parent/"uploads"
+UPLOAD_DIR.mkdir(parents=True,exist_ok=True)
+engine=create_engine(DATABASE_URL,connect_args={"check_same_thread":False} if DATABASE_URL.startswith("sqlite") else {},pool_pre_ping=True)
+SessionLocal=sessionmaker(bind=engine,expire_on_commit=False)
+class Passwords:
+    @staticmethod
+    def hash(value:str)->str:
+        return bcrypt.hashpw(value.encode("utf-8"),bcrypt.gensalt()).decode("utf-8")
+
+    @staticmethod
+    def verify(value:str,hashed:str)->bool:
+        try:
+            return bcrypt.checkpw(value.encode("utf-8"),hashed.encode("utf-8"))
+        except (ValueError,TypeError):
+            return False
+
+pwd=Passwords()
+bearer=HTTPBearer()
+
+class Base(DeclarativeBase): pass
+class Branch(Base):
+    __tablename__="branches"
+    id:Mapped[int]=mapped_column(primary_key=True)
+    name:Mapped[str]=mapped_column(String(120),unique=True)
+    address:Mapped[str]=mapped_column(String(255))
+    active:Mapped[bool]=mapped_column(Boolean,default=True)
+class User(Base):
+    __tablename__="users"
+    id:Mapped[int]=mapped_column(primary_key=True)
+    name:Mapped[str]=mapped_column(String(100))
+    email:Mapped[str]=mapped_column(String(150),unique=True,index=True)
+    password_hash:Mapped[str]=mapped_column(String(255))
+    role:Mapped[str]=mapped_column(String(20),default="sales")
+    branch_id:Mapped[int|None]=mapped_column(ForeignKey("branches.id"),nullable=True,index=True)
+    photo_url:Mapped[str|None]=mapped_column(String(255),nullable=True)
+    active:Mapped[bool]=mapped_column(Boolean,default=True)
+    must_change_password:Mapped[bool]=mapped_column(Boolean,default=True)
+    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
+    deleted_at:Mapped[datetime|None]=mapped_column(DateTime,nullable=True)
+class Product(Base):
+    __tablename__="products"
+    id:Mapped[int]=mapped_column(primary_key=True)
+    name:Mapped[str]=mapped_column(String(160),index=True)
+    sku:Mapped[str]=mapped_column(String(80),unique=True,index=True)
+    category:Mapped[str]=mapped_column(String(80))
+    branch_id:Mapped[int|None]=mapped_column(ForeignKey("branches.id"),nullable=True,index=True)
+    stock:Mapped[int]=mapped_column(Integer,default=0)
+    reorder_level:Mapped[int]=mapped_column(Integer,default=5)
+    cost_price:Mapped[Decimal]=mapped_column(Numeric(14,2))
+    selling_price:Mapped[Decimal]=mapped_column(Numeric(14,2))
+    active:Mapped[bool]=mapped_column(Boolean,default=True)
+class Customer(Base):
+    __tablename__="customers"
+    id:Mapped[int]=mapped_column(primary_key=True)
+    name:Mapped[str]=mapped_column(String(120),index=True)
+    phone:Mapped[str|None]=mapped_column(String(30),nullable=True)
+    email:Mapped[str|None]=mapped_column(String(150),nullable=True)
+class Sale(Base):
+    __tablename__="sales"
+    id:Mapped[int]=mapped_column(primary_key=True)
+    receipt_no:Mapped[str]=mapped_column(String(40),unique=True,index=True)
+    user_id:Mapped[int]=mapped_column(ForeignKey("users.id"))
+    customer_id:Mapped[int|None]=mapped_column(ForeignKey("customers.id"),nullable=True)
+    branch_id:Mapped[int|None]=mapped_column(ForeignKey("branches.id"),nullable=True,index=True)
+    subtotal:Mapped[Decimal]=mapped_column(Numeric(14,2))
+    discount:Mapped[Decimal]=mapped_column(Numeric(14,2),default=0)
+    total:Mapped[Decimal]=mapped_column(Numeric(14,2))
+    payment_method:Mapped[str]=mapped_column(String(30),default="cash")
+    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
+    items:Mapped[list["SaleItem"]]=relationship(cascade="all, delete-orphan")
+class SaleItem(Base):
+    __tablename__="sale_items"
+    id:Mapped[int]=mapped_column(primary_key=True)
+    sale_id:Mapped[int]=mapped_column(ForeignKey("sales.id"))
+    product_id:Mapped[int]=mapped_column(ForeignKey("products.id"))
+    quantity:Mapped[int]=mapped_column(Integer)
+    unit_price:Mapped[Decimal]=mapped_column(Numeric(14,2))
+    unit_cost:Mapped[Decimal]=mapped_column(Numeric(14,2))
+class StockAdjustment(Base):
+    __tablename__="stock_adjustments"
+    id:Mapped[int]=mapped_column(primary_key=True)
+    product_id:Mapped[int]=mapped_column(ForeignKey("products.id"))
+    user_id:Mapped[int]=mapped_column(ForeignKey("users.id"))
+    quantity_change:Mapped[int]=mapped_column(Integer)
+    reason:Mapped[str]=mapped_column(String(40))
+    note:Mapped[str]=mapped_column(String(255),default="")
+    photo_url:Mapped[str|None]=mapped_column(String(255),nullable=True)
+    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
+class AuditLog(Base):
+    __tablename__="audit_logs"
+    id:Mapped[int]=mapped_column(primary_key=True)
+    user_id:Mapped[int]=mapped_column(ForeignKey("users.id"))
+    action:Mapped[str]=mapped_column(String(80))
+    detail:Mapped[str]=mapped_column(String(255))
+    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
+class CompanySettings(Base):
+    __tablename__="company_settings"
+    id:Mapped[int]=mapped_column(primary_key=True,default=1)
+    company_name:Mapped[str]=mapped_column(String(160),default="Bidzy Computers Limited")
+    owner_name:Mapped[str]=mapped_column(String(120),default="")
+    address:Mapped[str]=mapped_column(String(255),default="15, Oremeta Street, Computer Village, Ikeja, Lagos.\n8, Ebinpeju Street, Obanikoro Estate, Obanikoro, Lagos.")
+    phone:Mapped[str]=mapped_column(String(40),default="")
+    email:Mapped[str]=mapped_column(String(150),default="")
+    receipt_footer:Mapped[str]=mapped_column(String(255),default="Thank you for your purchase.")
+    low_stock_email:Mapped[bool]=mapped_column(Boolean,default=True)
+
+Base.metadata.create_all(engine)
+for table_name in ("users","products","sales"):
+    if table_name in inspect(engine).get_table_names() and "branch_id" not in {c["name"] for c in inspect(engine).get_columns(table_name)}:
+        with engine.begin() as connection:
+            connection.execute(text(f"ALTER TABLE {table_name} ADD COLUMN branch_id INTEGER REFERENCES branches(id)"))
+for table_name in ("users","stock_adjustments"):
+    if table_name in inspect(engine).get_table_names() and "photo_url" not in {c["name"] for c in inspect(engine).get_columns(table_name)}:
+        with engine.begin() as connection:
+            connection.execute(text(f"ALTER TABLE {table_name} ADD COLUMN photo_url VARCHAR(255)"))
+with SessionLocal() as db:
+    first_branch_id=db.scalar(select(Branch.id).order_by(Branch.id))
+if first_branch_id:
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE products SET branch_id=:branch_id WHERE branch_id IS NULL"),{"branch_id":first_branch_id})
+        connection.execute(text("UPDATE sales SET branch_id=:branch_id WHERE branch_id IS NULL"),{"branch_id":first_branch_id})
+        connection.execute(text("UPDATE users SET branch_id=:branch_id WHERE branch_id IS NULL AND role!='admin'"),{"branch_id":first_branch_id})
+if "users" in inspect(engine).get_table_names() and "deleted_at" not in {c["name"] for c in inspect(engine).get_columns("users")}:
+    with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE users ADD COLUMN deleted_at DATETIME"))
+if "company_settings" in inspect(engine).get_table_names() and "owner_name" not in {c["name"] for c in inspect(engine).get_columns("company_settings")}:
+    with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE company_settings ADD COLUMN owner_name VARCHAR(120) DEFAULT ''"))
+with SessionLocal() as db:
+    default_branches=(
+        ("ItemDA","ItemDA Branch"),
+        ("Obanikoro","8, Ebinpeju Street, Obanikoro Estate, Obanikoro, Lagos."),
+        ("Computer Village, Ikeja","15, Oremeta Street, Computer Village, Ikeja, Lagos."),
+    )
+    existing_branch_names=set(db.scalars(select(Branch.name)).all())
+    for branch_name,branch_address in default_branches:
+        if branch_name not in existing_branch_names:
+            db.add(Branch(name=branch_name,address=branch_address))
+    db.commit()
+    if not db.scalar(select(User).where(User.email==os.getenv("ADMIN_EMAIL","admin@bidzy.com.ng"))):
+        initial_admin_password=os.getenv("ADMIN_PASSWORD")
+        if not initial_admin_password: raise RuntimeError("Set ADMIN_PASSWORD before initializing a new database")
+        db.add(User(name="Company Owner",email=os.getenv("ADMIN_EMAIL","admin@bidzy.com.ng"),password_hash=pwd.hash(initial_admin_password),role="admin",must_change_password=True))
+        db.commit()
+    if os.getenv("SEED_SAMPLE_DATA")=="1" and not db.scalar(select(func.count(Product.id))):
+        db.add_all([
+            Product(name="MacBook Air M3 13-inch",sku="LAP-APL-M3-256",category="Laptops",stock=8,reorder_level=4,cost_price=1620000,selling_price=1850000),
+            Product(name="HP EliteBook 840 G10",sku="LAP-HP-840G10",category="Laptops",stock=4,reorder_level=5,cost_price=990000,selling_price=1125000),
+            Product(name="Samsung Galaxy A55 5G",sku="PHN-SAM-A55",category="Phones",stock=14,reorder_level=5,cost_price=570000,selling_price=635000),
+            Product(name="Logitech MX Master 3S",sku="ACC-LOG-MX3S",category="Accessories",stock=6,reorder_level=5,cost_price=129000,selling_price=165000),
+            Product(name="Oraimo PowerBox 500",sku="GAD-ORA-PB500",category="Gadgets",stock=3,reorder_level=5,cost_price=44000,selling_price=58500),
+            Product(name="Kingston 16GB DDR4 RAM",sku="PRT-KNG-16D4",category="Computer Parts",stock=22,reorder_level=8,cost_price=48000,selling_price=62000),
+        ])
+        db.commit()
+
+app=FastAPI(title="Bidzy API",version="1.0.0")
+app.mount("/uploads",StaticFiles(directory=str(UPLOAD_DIR)),name="uploads")
+app.add_middleware(CORSMiddleware,allow_origins=["http://localhost:5173"],allow_credentials=True,allow_methods=["*"],allow_headers=["*"])
+def get_db():
+    db=SessionLocal()
+    try: yield db
+    finally: db.close()
+def token(user:User): return jwt.encode({"sub":str(user.id),"role":user.role,"branch_id":user.branch_id,"exp":datetime.now(timezone.utc)+timedelta(hours=8)},SECRET,algorithm="HS256")
+def current_user(c:HTTPAuthorizationCredentials=Depends(bearer),db:Session=Depends(get_db)):
+    try: uid=int(jwt.decode(c.credentials,SECRET,algorithms=["HS256"])["sub"])
+    except (JWTError,KeyError,ValueError): raise HTTPException(status_code=401,detail="Invalid or expired session")
+    user=db.get(User,uid)
+    if not user or not user.active: raise HTTPException(status_code=401,detail="Account is unavailable")
+    return user
+def admin(user:User=Depends(current_user)):
+    if user.role!="admin": raise HTTPException(status_code=403,detail="Administrator access required")
+    return user
+def manager_or_admin(user:User=Depends(current_user)):
+    if user.role not in ("admin","manager"): raise HTTPException(status_code=403,detail="Branch Manager or Administrator access required")
+    return user
+def sales_or_admin(user:User=Depends(current_user)):
+    if user.role not in ("admin","sales"): raise HTTPException(status_code=403,detail="This account has view-only access")
+    return user
+async def save_image(upload:UploadFile,prefix:str)->str:
+    if upload.content_type not in ("image/jpeg","image/png","image/webp"): raise HTTPException(status_code=400,detail="Use a JPG, PNG, or WebP image")
+    data=await upload.read()
+    if len(data)>5*1024*1024: raise HTTPException(status_code=400,detail="Image must not exceed 5 MB")
+    suffix={"image/jpeg":".jpg","image/png":".png","image/webp":".webp"}[upload.content_type]
+    filename=f"{prefix}-{uuid4().hex}{suffix}";(UPLOAD_DIR/filename).write_bytes(data);return f"/uploads/{filename}"
+def audit(db:Session,user_id:int,action:str,detail:str): db.add(AuditLog(user_id=user_id,action=action,detail=detail))
+
+class LoginIn(BaseModel): email:str; password:str
+class ProfileIn(BaseModel): name:str=Field(min_length=2,max_length=100)
+class BranchIn(BaseModel): name:str=Field(min_length=2,max_length=120); address:str=Field(min_length=4,max_length=255)
+class UserIn(BaseModel): name:str; email:str; temporary_password:str=Field(min_length=8); role:Literal["manager","sales"]="sales"; branch_id:int
+class PasswordIn(BaseModel): current_password:str; new_password:str=Field(min_length=8)
+class ProductIn(BaseModel): name:str; sku:str; category:str; branch_id:int|None=None; stock:int=Field(ge=0); reorder_level:int=Field(ge=0,default=5); cost_price:Decimal=Field(gt=0); selling_price:Decimal=Field(gt=0)
+class SaleLine(BaseModel): product_id:int; quantity:int=Field(gt=0)
+class SaleIn(BaseModel): customer_id:int|None=None; discount:Decimal=Field(ge=0,default=0); payment_method:Literal["cash","transfer","card"]="cash"; items:list[SaleLine]=Field(min_length=1)
+class AdjustmentIn(BaseModel): product_id:int; quantity_change:int; reason:Literal["received","damaged","returned","correction"]; note:str=""
+class CustomerIn(BaseModel): name:str=Field(min_length=2); phone:str=""; email:str=""
+class SettingsIn(BaseModel): company_name:str=Field(min_length=2); owner_name:str=""; address:str=""; phone:str=""; email:str=""; receipt_footer:str="Thank you for your patronage."; low_stock_email:bool=True
+
+@app.get("/api/health")
+def health(): return {"status":"ok","service":"Bidzy"}
+@app.post("/api/auth/login")
+def login(data:LoginIn,db:Session=Depends(get_db)):
+    user=db.scalar(select(User).where(User.email==data.email.lower()))
+    if not user or not pwd.verify(data.password,user.password_hash): raise HTTPException(status_code=401,detail="Invalid email or password")
+    audit(db,user.id,"login","Signed in");db.commit()
+    branch=db.get(Branch,user.branch_id) if user.branch_id else None
+    return {"access_token":token(user),"user":{"id":user.id,"name":user.name,"role":user.role,"branch_id":user.branch_id,"branch_name":branch.name if branch else "All branches","photo_url":user.photo_url,"must_change_password":user.must_change_password}}
+@app.get("/api/auth/me")
+def me(user:User=Depends(current_user),db:Session=Depends(get_db)):
+    branch=db.get(Branch,user.branch_id) if user.branch_id else None
+    return {"id":user.id,"name":user.name,"email":user.email,"role":user.role,"branch_id":user.branch_id,"branch_name":branch.name if branch else "All branches","photo_url":user.photo_url,"active":user.active,"must_change_password":user.must_change_password}
+@app.patch("/api/auth/profile")
+def update_profile(data:ProfileIn,user:User=Depends(current_user),db:Session=Depends(get_db)):
+    previous=user.name
+    user.name=data.name.strip()
+    audit(db,user.id,"profile_updated",f"Display name changed from {previous} to {user.name}")
+    db.commit()
+    branch=db.get(Branch,user.branch_id) if user.branch_id else None
+    return {"id":user.id,"name":user.name,"email":user.email,"role":user.role,"branch_id":user.branch_id,"branch_name":branch.name if branch else "All branches","photo_url":user.photo_url,"active":user.active,"must_change_password":user.must_change_password}
+@app.post("/api/auth/photo")
+async def upload_profile_photo(photo:UploadFile=File(...),user:User=Depends(current_user),db:Session=Depends(get_db)):
+    user.photo_url=await save_image(photo,f"profile-{user.id}");audit(db,user.id,"profile_photo_updated","Profile picture updated");db.commit()
+    return {"photo_url":user.photo_url}
+@app.post("/api/auth/change-password")
+def change_password(data:PasswordIn,user:User=Depends(current_user),db:Session=Depends(get_db)):
+    if not pwd.verify(data.current_password,user.password_hash): raise HTTPException(status_code=400,detail="Current password is incorrect")
+    user.password_hash=pwd.hash(data.new_password);user.must_change_password=False;audit(db,user.id,"password_change","Password changed");db.commit()
+    return {"ok":True}
+@app.post("/api/users",status_code=201)
+def create_user(data:UserIn,owner:User=Depends(admin),db:Session=Depends(get_db)):
+    if db.scalar(select(User).where(User.email==data.email.lower())): raise HTTPException(status_code=409,detail="Email already exists")
+    branch=db.get(Branch,data.branch_id)
+    if not branch or not branch.active: raise HTTPException(status_code=400,detail="Select an active branch")
+    user=User(name=data.name,email=data.email.lower(),password_hash=pwd.hash(data.temporary_password),role=data.role,branch_id=data.branch_id,must_change_password=True)
+    db.add(user);audit(db,owner.id,"staff_created",f"Created {data.role} account for {data.email}");db.commit();db.refresh(user)
+    return {"id":user.id,"name":user.name,"email":user.email,"role":user.role,"branch_id":user.branch_id,"branch_name":branch.name,"must_change_password":True}
+@app.get("/api/users")
+def list_users(_:User=Depends(admin),db:Session=Depends(get_db)):
+    users=db.scalars(select(User).where(User.deleted_at.is_(None)).order_by(User.created_at.desc())).all()
+    branches={b.id:b.name for b in db.scalars(select(Branch)).all()}
+    return [{"id":u.id,"name":u.name,"email":u.email,"role":u.role,"branch_id":u.branch_id,"branch_name":branches.get(u.branch_id,"All branches"),"active":u.active,"must_change_password":u.must_change_password,"created_at":u.created_at} for u in users]
+@app.get("/api/branches")
+def list_branches(db:Session=Depends(get_db),_:User=Depends(current_user)):
+    rows=db.scalars(select(Branch).where(Branch.active.is_(True)).order_by(Branch.name)).all()
+    return [{"id":b.id,"name":b.name,"address":b.address} for b in rows]
+@app.post("/api/branches",status_code=201)
+def create_branch(data:BranchIn,owner:User=Depends(admin),db:Session=Depends(get_db)):
+    name=data.name.strip()
+    if db.scalar(select(Branch).where(func.lower(Branch.name)==name.lower())): raise HTTPException(status_code=409,detail="A branch with this name already exists")
+    branch=Branch(name=name,address=data.address.strip());db.add(branch);audit(db,owner.id,"branch_created",name);db.commit();db.refresh(branch)
+    return {"id":branch.id,"name":branch.name,"address":branch.address}
+@app.put("/api/branches/{branch_id}")
+def update_branch(branch_id:int,data:BranchIn,owner:User=Depends(admin),db:Session=Depends(get_db)):
+    branch=db.get(Branch,branch_id)
+    if not branch or not branch.active: raise HTTPException(status_code=404,detail="Branch not found")
+    duplicate=db.scalar(select(Branch).where(func.lower(Branch.name)==data.name.strip().lower(),Branch.id!=branch_id))
+    if duplicate: raise HTTPException(status_code=409,detail="A branch with this name already exists")
+    branch.name=data.name.strip();branch.address=data.address.strip();audit(db,owner.id,"branch_updated",branch.name);db.commit()
+    return {"id":branch.id,"name":branch.name,"address":branch.address}
+@app.delete("/api/branches/{branch_id}")
+def delete_branch(branch_id:int,owner:User=Depends(admin),db:Session=Depends(get_db)):
+    branch=db.get(Branch,branch_id)
+    if not branch or not branch.active: raise HTTPException(status_code=404,detail="Branch not found")
+    assigned_users=db.scalar(select(func.count(User.id)).where(User.branch_id==branch_id,User.deleted_at.is_(None))) or 0
+    active_products=db.scalar(select(func.count(Product.id)).where(Product.branch_id==branch_id,Product.active.is_(True))) or 0
+    if assigned_users or active_products: raise HTTPException(status_code=409,detail="Move or remove this branch's active staff and products before deleting it")
+    branch.active=False;audit(db,owner.id,"branch_archived",branch.name);db.commit();return {"ok":True}
+@app.patch("/api/users/{user_id}/status")
+def set_user_status(user_id:int,active:bool,owner:User=Depends(admin),db:Session=Depends(get_db)):
+    user=db.get(User,user_id)
+    if not user or user.id==owner.id: raise HTTPException(status_code=400,detail="This account cannot be changed")
+    user.active=active;audit(db,owner.id,"staff_status_changed",f"{user.email}: active={active}");db.commit()
+    return {"ok":True,"active":user.active}
+@app.delete("/api/users/{user_id}")
+def delete_user(user_id:int,owner:User=Depends(admin),db:Session=Depends(get_db)):
+    user=db.get(User,user_id)
+    if not user or user.deleted_at is not None: raise HTTPException(status_code=404,detail="Staff account not found")
+    if user.id==owner.id: raise HTTPException(status_code=400,detail="You cannot delete your own signed-in account")
+    user.active=False
+    user.deleted_at=datetime.utcnow()
+    audit(db,owner.id,"staff_archived",f"Archived {user.name} ({user.email}); historical sales retained")
+    db.commit()
+    return {"ok":True,"message":"Staff account deleted; historical sales and receipt attribution retained"}
+@app.get("/api/products")
+def list_products(q:str="",branch_id:int|None=None,db:Session=Depends(get_db),user:User=Depends(current_user)):
+    stmt=select(Product).where(Product.active.is_(True))
+    if user.role!="admin": stmt=stmt.where(Product.branch_id==user.branch_id)
+    elif branch_id: stmt=stmt.where(Product.branch_id==branch_id)
+    if q: stmt=stmt.where(Product.name.ilike(f"%{q}%"))
+    rows=db.scalars(stmt.order_by(Product.name)).all()
+    branches={b.id:b.name for b in db.scalars(select(Branch)).all()}
+    return [{"id":p.id,"name":p.name,"sku":p.sku,"category":p.category,"branch_id":p.branch_id,"branch_name":branches.get(p.branch_id,"Unassigned"),"stock":p.stock,"reorder_level":p.reorder_level,"cost_price":p.cost_price,"selling_price":p.selling_price,"unit_value":p.selling_price,"total_value":p.selling_price*p.stock,"active":p.active} for p in rows]
+@app.post("/api/products",status_code=201)
+def create_product(data:ProductIn,owner:User=Depends(manager_or_admin),db:Session=Depends(get_db)):
+    if db.scalar(select(Product).where(Product.sku==data.sku.upper())): raise HTTPException(status_code=409,detail="SKU already exists")
+    values=data.model_dump();values["sku"]=data.sku.upper();values["branch_id"]=owner.branch_id if owner.role=="manager" else data.branch_id
+    if not values["branch_id"] or not db.get(Branch,values["branch_id"]): raise HTTPException(status_code=400,detail="Select a valid branch")
+    product=Product(**values);db.add(product);audit(db,owner.id,"product_created",product.sku);db.commit();db.refresh(product)
+    return {"id":product.id,"name":product.name,"sku":product.sku,"category":product.category,"branch_id":product.branch_id,"stock":product.stock,"reorder_level":product.reorder_level,"cost_price":product.cost_price,"selling_price":product.selling_price}
+@app.put("/api/products/{product_id}")
+def update_product(product_id:int,data:ProductIn,owner:User=Depends(admin),db:Session=Depends(get_db)):
+    product=db.get(Product,product_id)
+    if not product or (owner.role=="manager" and product.branch_id!=owner.branch_id): raise HTTPException(status_code=404,detail="Product not found")
+    duplicate=db.scalar(select(Product).where(Product.sku==data.sku.upper(),Product.id!=product_id))
+    if duplicate: raise HTTPException(status_code=409,detail="SKU already exists")
+    for key,value in data.model_dump().items():
+        if key=="branch_id" and owner.role=="manager": continue
+        setattr(product,key,data.sku.upper() if key=="sku" else value)
+    audit(db,owner.id,"product_updated",product.sku);db.commit()
+    return {"ok":True}
+@app.delete("/api/products/{product_id}")
+def delete_product(product_id:int,owner:User=Depends(admin),db:Session=Depends(get_db)):
+    product=db.get(Product,product_id)
+    if not product or not product.active or (owner.role=="manager" and product.branch_id!=owner.branch_id): raise HTTPException(status_code=404,detail="Product not found")
+    product.active=False
+    audit(db,owner.id,"product_archived",f"{product.name} ({product.sku})")
+    db.commit()
+    return {"ok":True,"message":"Product removed from active inventory"}
+@app.post("/api/sales",status_code=201)
+def create_sale(data:SaleIn,user:User=Depends(current_user),db:Session=Depends(get_db)):
+    products_by_id={p.id:p for p in db.scalars(select(Product).where(Product.id.in_([x.product_id for x in data.items])).with_for_update())}
+    subtotal=Decimal("0");lines=[]
+    for item in data.items:
+        product=products_by_id.get(item.product_id)
+        if not product or product.stock<item.quantity: raise HTTPException(status_code=409,detail=f"Insufficient stock for product {item.product_id}")
+        if user.role!="admin" and product.branch_id!=user.branch_id: raise HTTPException(status_code=403,detail="Product belongs to another branch")
+        subtotal+=product.selling_price*item.quantity;lines.append((product,item))
+    branch_ids={product.branch_id for product,item in lines}
+    if len(branch_ids)!=1: raise HTTPException(status_code=400,detail="A sale cannot contain products from different branches")
+    if data.discount>subtotal: raise HTTPException(status_code=400,detail="Discount cannot exceed subtotal")
+    sale_branch_id=next(iter(branch_ids))
+    sale=Sale(receipt_no=f"INV-B{sale_branch_id}-{datetime.utcnow():%Y%m%d-%H%M%S%f}",user_id=user.id,customer_id=data.customer_id,branch_id=sale_branch_id,subtotal=subtotal,discount=data.discount,total=subtotal-data.discount,payment_method=data.payment_method)
+    db.add(sale);db.flush()
+    for product,item in lines:
+        product.stock-=item.quantity;db.add(SaleItem(sale_id=sale.id,product_id=product.id,quantity=item.quantity,unit_price=product.selling_price,unit_cost=product.cost_price))
+    audit(db,user.id,"sale_completed",f"{sale.receipt_no} total {sale.total}");db.commit();db.refresh(sale)
+    return {"id":sale.id,"receipt_no":sale.receipt_no,"total":sale.total,"created_at":sale.created_at}
+@app.get("/api/sales")
+def list_sales(start_date:str|None=None,end_date:str|None=None,db:Session=Depends(get_db),user:User=Depends(current_user)):
+    stmt=select(Sale,User.name,User.role,Customer.name,Branch.name).join(User,Sale.user_id==User.id).outerjoin(Customer,Sale.customer_id==Customer.id).outerjoin(Branch,Sale.branch_id==Branch.id)
+    if user.role=="manager": stmt=stmt.where(Sale.branch_id==user.branch_id)
+    elif user.role=="sales": stmt=stmt.where(Sale.user_id==user.id)
+    if start_date: stmt=stmt.where(func.date(Sale.created_at)>=start_date)
+    if end_date: stmt=stmt.where(func.date(Sale.created_at)<=end_date)
+    rows=db.execute(stmt.order_by(Sale.created_at.desc()).limit(500)).all()
+    return [{"id":s.id,"receipt_no":s.receipt_no,"sales_rep":rep,"sales_role":"CEO / Administrator" if role=="admin" else "Branch Manager" if role=="manager" else "Sales Representative","branch":branch or "Unassigned","customer":customer or "Walk-in customer","subtotal":s.subtotal,"discount":s.discount,"total":s.total,"payment_method":s.payment_method,"created_at":s.created_at} for s,rep,role,customer,branch in rows]
+@app.get("/api/sales/{sale_id}")
+def sale_detail(sale_id:int,db:Session=Depends(get_db),user:User=Depends(current_user)):
+    sale=db.get(Sale,sale_id)
+    if not sale: raise HTTPException(status_code=404,detail="Sale not found")
+    if user.role=="manager" and sale.branch_id!=user.branch_id: raise HTTPException(status_code=404,detail="Sale not found")
+    if user.role=="sales" and sale.user_id!=user.id: raise HTTPException(status_code=404,detail="Sale not found")
+    rows=db.execute(select(SaleItem,Product.name).join(Product,SaleItem.product_id==Product.id).where(SaleItem.sale_id==sale_id)).all()
+    rep=db.get(User,sale.user_id);customer=db.get(Customer,sale.customer_id) if sale.customer_id else None
+    return {"id":sale.id,"receipt_no":sale.receipt_no,"subtotal":sale.subtotal,"discount":sale.discount,"total":sale.total,"payment_method":sale.payment_method,"created_at":sale.created_at,"customer":customer.name if customer else "Walk-in customer","sales_rep":rep.name if rep else "Unknown","items":[{"name":name,"quantity":item.quantity,"unit_price":item.unit_price} for item,name in rows]}
+@app.post("/api/stock-adjustments",status_code=201)
+def adjust(data:AdjustmentIn,owner:User=Depends(admin),db:Session=Depends(get_db)):
+    product=db.scalar(select(Product).where(Product.id==data.product_id).with_for_update())
+    if not product or (owner.role=="manager" and product.branch_id!=owner.branch_id) or product.stock+data.quantity_change<0: raise HTTPException(status_code=400,detail="Invalid stock adjustment")
+    product.stock+=data.quantity_change;row=StockAdjustment(**data.model_dump(),user_id=owner.id);db.add(row);db.flush();audit(db,owner.id,"stock_adjusted",f"{product.sku}: {data.quantity_change:+d}");db.commit();return {"ok":True,"id":row.id,"new_stock":product.stock}
+@app.post("/api/stock-adjustments/{adjustment_id}/photo")
+async def upload_adjustment_photo(adjustment_id:int,photo:UploadFile=File(...),owner:User=Depends(admin),db:Session=Depends(get_db)):
+    row=db.get(StockAdjustment,adjustment_id)
+    if not row: raise HTTPException(status_code=404,detail="Stock adjustment not found")
+    row.photo_url=await save_image(photo,f"adjustment-{adjustment_id}");audit(db,owner.id,"adjustment_photo_added",str(adjustment_id));db.commit();return {"photo_url":row.photo_url}
+@app.get("/api/stock-adjustments")
+def list_adjustments(user:User=Depends(manager_or_admin),db:Session=Depends(get_db)):
+    stmt=select(StockAdjustment,Product.name,User.name).join(Product,StockAdjustment.product_id==Product.id).join(User,StockAdjustment.user_id==User.id)
+    if user.role=="manager": stmt=stmt.where(Product.branch_id==user.branch_id)
+    rows=db.execute(stmt.order_by(StockAdjustment.created_at.desc()).limit(200)).all()
+    return [{"id":a.id,"product":product,"user":user,"quantity_change":a.quantity_change,"reason":a.reason,"note":a.note,"photo_url":a.photo_url,"created_at":a.created_at} for a,product,user in rows]
+@app.get("/api/customers")
+def list_customers(db:Session=Depends(get_db),_:User=Depends(current_user)):
+    rows=db.scalars(select(Customer).order_by(Customer.name)).all()
+    return [{"id":c.id,"name":c.name,"phone":c.phone or "","email":c.email or ""} for c in rows]
+@app.post("/api/customers",status_code=201)
+def create_customer(data:CustomerIn,user:User=Depends(sales_or_admin),db:Session=Depends(get_db)):
+    customer=Customer(**data.model_dump());db.add(customer);audit(db,user.id,"customer_created",data.name);db.commit();db.refresh(customer)
+    return {"id":customer.id,"name":customer.name,"phone":customer.phone,"email":customer.email}
+@app.put("/api/customers/{customer_id}")
+def update_customer(customer_id:int,data:CustomerIn,user:User=Depends(sales_or_admin),db:Session=Depends(get_db)):
+    customer=db.get(Customer,customer_id)
+    if not customer: raise HTTPException(status_code=404,detail="Customer not found")
+    for key,value in data.model_dump().items(): setattr(customer,key,value)
+    audit(db,user.id,"customer_updated",data.name);db.commit();return {"ok":True}
+@app.get("/api/reports/summary")
+def report(owner:User=Depends(manager_or_admin),db:Session=Depends(get_db)):
+    today=datetime.utcnow().date()
+    stmt=select(Sale).where(func.date(Sale.created_at)==today)
+    if owner.role=="manager": stmt=stmt.where(Sale.branch_id==owner.branch_id)
+    sales=db.scalars(stmt).all()
+    return {"date":str(today),"transactions":len(sales),"revenue":sum((s.total for s in sales),Decimal("0")),"discounts":sum((s.discount for s in sales),Decimal("0")),"generated_for":owner.name}
+@app.get("/api/reports/range")
+def range_report(start_date:str,end_date:str,owner:User=Depends(admin),db:Session=Depends(get_db)):
+    stmt=select(Sale).where(func.date(Sale.created_at)>=start_date,func.date(Sale.created_at)<=end_date)
+    if owner.role=="manager": stmt=stmt.where(Sale.branch_id==owner.branch_id)
+    sales=db.scalars(stmt).all()
+    ids=[s.id for s in sales]
+    items=db.scalars(select(SaleItem).where(SaleItem.sale_id.in_(ids))).all() if ids else []
+    revenue=sum((s.total for s in sales),Decimal("0"));cost=sum((i.unit_cost*i.quantity for i in items),Decimal("0"))
+    return {"start_date":start_date,"end_date":end_date,"transactions":len(sales),"revenue":revenue,"discounts":sum((s.discount for s in sales),Decimal("0")),"cost":cost,"gross_profit":revenue-cost,"generated_for":owner.name}
+@app.get("/api/settings")
+def get_settings(db:Session=Depends(get_db),_:User=Depends(current_user)):
+    row=db.get(CompanySettings,1)
+    if not row: row=CompanySettings(id=1);db.add(row);db.commit();db.refresh(row)
+    return {"company_name":row.company_name,"owner_name":row.owner_name,"address":row.address,"phone":row.phone,"email":row.email,"receipt_footer":row.receipt_footer,"low_stock_email":row.low_stock_email}
+@app.put("/api/settings")
+def save_settings(data:SettingsIn,owner:User=Depends(admin),db:Session=Depends(get_db)):
+    row=db.get(CompanySettings,1) or CompanySettings(id=1)
+    for key,value in data.model_dump().items(): setattr(row,key,value)
+    db.add(row);audit(db,owner.id,"settings_updated","Company and receipt settings updated");db.commit();return {"ok":True}
+@app.get("/api/audit")
+def audit_log(_:User=Depends(admin),db:Session=Depends(get_db)): return db.scalars(select(AuditLog).order_by(AuditLog.created_at.desc()).limit(100)).all()
