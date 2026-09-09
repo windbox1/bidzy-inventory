@@ -1,7 +1,13 @@
 import json
 import os
+import hashlib
+import sqlite3
+import sys
+import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 from uuid import uuid4
 from datetime import datetime, timedelta, timezone
@@ -10,6 +16,8 @@ from typing import Literal
 
 import bcrypt
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile, status
+from fastapi.background import BackgroundTasks
+from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
@@ -18,10 +26,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text, create_engine, func, inspect, select, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
-default_database_url="sqlite:////tmp/bidzy-demo.db" if os.getenv("VERCEL") else "sqlite:///./novastock.db"
+PROJECT_DIR=Path(getattr(sys,"_MEIPASS",Path(__file__).resolve().parent.parent))
+DATA_DIR=Path(os.getenv("BIDZY_DATA_DIR",Path(__file__).resolve().parent.parent));DATA_DIR.mkdir(parents=True,exist_ok=True)
+default_database_url="sqlite:////tmp/bidzy-demo.db" if os.getenv("VERCEL") else f"sqlite:///{(DATA_DIR/'novastock.db').as_posix()}"
 DATABASE_URL=os.getenv("DATABASE_URL",default_database_url).replace("postgres://","postgresql+psycopg://",1)
 SECRET=os.getenv("JWT_SECRET","local-development-secret-change-me")
-UPLOAD_DIR=Path("/tmp/bidzy-uploads") if os.getenv("VERCEL") else Path(__file__).resolve().parent.parent/"uploads"
+UPLOAD_DIR=Path("/tmp/bidzy-uploads") if os.getenv("VERCEL") else DATA_DIR/"uploads"
 UPLOAD_DIR.mkdir(parents=True,exist_ok=True)
 engine=create_engine(DATABASE_URL,connect_args={"check_same_thread":False} if DATABASE_URL.startswith("sqlite") else {},pool_pre_ping=True)
 SessionLocal=sessionmaker(bind=engine,expire_on_commit=False)
@@ -439,27 +449,44 @@ def sync_status(user:User=Depends(current_user),db:Session=Depends(get_db)):
     last_synced=max((row.synced_at for row in rows if row.synced_at),default=None)
     return {"configured":bool(os.getenv("CLOUD_SYNC_URL") and os.getenv("SYNC_API_KEY")),"device_id":os.getenv("DEVICE_ID","LOCAL-DEVICE"),"pending":len(pending),"failed":sum(1 for row in pending if row.attempts>0),"last_synced":last_synced}
 @app.post("/api/sync/run")
-def run_sync(user:User=Depends(manager_or_admin),db:Session=Depends(get_db)):
+def run_sync(user:User=Depends(current_user),db:Session=Depends(get_db)):
     cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");api_key=os.getenv("SYNC_API_KEY","")
     if not cloud_url or not api_key: raise HTTPException(status_code=400,detail="Cloud synchronization is not configured yet")
     stmt=select(SyncOutbox).where(SyncOutbox.status!="synced")
-    if user.role=="manager": stmt=stmt.where(SyncOutbox.branch_id==user.branch_id)
+    if user.role!="admin": stmt=stmt.where(SyncOutbox.branch_id==user.branch_id)
     rows=db.scalars(stmt.order_by(SyncOutbox.created_at).limit(100)).all()
-    if not rows: return {"ok":True,"synced":0,"pending":0}
-    events=[{"id":row.id,"type":row.event_type,"entity_id":row.entity_id,"branch_id":row.branch_id,"device_id":os.getenv("DEVICE_ID","LOCAL-DEVICE"),"created_at":row.created_at.isoformat(),"payload":json.loads(row.payload)} for row in rows]
-    request_data=urllib.request.Request(f"{cloud_url}/api/sync/push",data=json.dumps({"events":events}).encode(),headers={"Content-Type":"application/json","X-Sync-Key":api_key},method="POST")
+    accepted:set[str]=set()
     try:
-        with urllib.request.urlopen(request_data,timeout=20) as response: result=json.loads(response.read().decode())
+        if rows:
+            events=[{"id":row.id,"type":row.event_type,"entity_id":row.entity_id,"branch_id":row.branch_id,"device_id":os.getenv("DEVICE_ID","LOCAL-DEVICE"),"created_at":row.created_at.isoformat(),"payload":json.loads(row.payload)} for row in rows]
+            request_data=urllib.request.Request(f"{cloud_url}/api/sync/push",data=None if not events else json.dumps({"events":events}).encode(),headers={"Content-Type":"application/json","X-Sync-Key":api_key},method="POST")
+            with urllib.request.urlopen(request_data,timeout=20) as response: result=json.loads(response.read().decode())
+            accepted=set(result.get("accepted",[]))
+        branch=db.get(Branch,user.branch_id) if user.branch_id else None
+        branch_name=branch.name if branch else os.getenv("DEVICE_BRANCH","").strip()
+        products=[]
+        if branch_name:
+            product_request=urllib.request.Request(f"{cloud_url}/api/sync/products?branch={urllib.parse.quote(branch_name)}",headers={"X-Sync-Key":api_key})
+            with urllib.request.urlopen(product_request,timeout=20) as response: products=json.loads(response.read().decode()).get("products",[])
     except (urllib.error.URLError,TimeoutError,ValueError) as exc:
         for row in rows: row.attempts+=1;row.last_error=str(exc)[:255]
         db.commit();raise HTTPException(status_code=503,detail="Cloud synchronization is temporarily unavailable")
-    accepted=set(result.get("accepted",[]));now=datetime.utcnow()
+    now=datetime.utcnow()
     for row in rows:
         row.attempts+=1
         if row.id in accepted: row.status="synced";row.synced_at=now;row.last_error=""
         else: row.last_error="Cloud did not acknowledge this event"
+    pulled=0
+    if branch_name and branch:
+        for remote in products:
+            product=db.scalar(select(Product).where(Product.sku==str(remote.get("sku",""))))
+            if not product:
+                product=Product(name=str(remote.get("name","")),sku=str(remote.get("sku","")),category=str(remote.get("category","Uncategorized")),branch_id=branch.id,stock=max(0,int(remote.get("stock",0))),reorder_level=max(0,int(remote.get("reorder_level",0))),cost_price=Decimal(str(remote.get("cost_price",0))),selling_price=Decimal(str(remote.get("selling_price",0))),active=True)
+                db.add(product);pulled+=1
+            elif product.branch_id==branch.id:
+                product.name=str(remote.get("name",product.name));product.category=str(remote.get("category",product.category));product.reorder_level=max(0,int(remote.get("reorder_level",product.reorder_level)));product.cost_price=Decimal(str(remote.get("cost_price",product.cost_price)));product.selling_price=Decimal(str(remote.get("selling_price",product.selling_price)))
     db.commit();remaining=db.scalar(select(func.count(SyncOutbox.id)).where(SyncOutbox.status!="synced")) or 0
-    return {"ok":True,"synced":len(accepted),"pending":remaining}
+    return {"ok":True,"synced":len(accepted),"products_received":pulled,"pending":remaining}
 @app.get("/api/reports/range")
 def range_report(start_date:str,end_date:str,owner:User=Depends(admin),db:Session=Depends(get_db)):
     stmt=select(Sale).where(func.date(Sale.created_at)>=start_date,func.date(Sale.created_at)<=end_date)
@@ -481,3 +508,50 @@ def save_settings(data:SettingsIn,owner:User=Depends(admin),db:Session=Depends(g
     db.add(row);audit(db,owner.id,"settings_updated","Company and receipt settings updated");db.commit();return {"ok":True}
 @app.get("/api/audit")
 def audit_log(_:User=Depends(admin),db:Session=Depends(get_db)): return db.scalars(select(AuditLog).order_by(AuditLog.created_at.desc()).limit(100)).all()
+
+def sqlite_database_path()->Path:
+    if not DATABASE_URL.startswith("sqlite:///"): raise HTTPException(status_code=400,detail="Desktop backup is available only for the local SQLite database")
+    return Path(DATABASE_URL.removeprefix("sqlite:///"))
+
+@app.get("/api/admin/backup")
+def download_backup(tasks:BackgroundTasks,_:User=Depends(admin)):
+    source_path=sqlite_database_path();work=Path(tempfile.mkdtemp(prefix="bidzy-backup-"));snapshot=work/"bidzy.db"
+    source=sqlite3.connect(source_path);target=sqlite3.connect(snapshot)
+    try: source.backup(target)
+    finally: target.close();source.close()
+    checksum=hashlib.sha256(snapshot.read_bytes()).hexdigest();manifest={"format":"bidzy-backup-v1","created_at":datetime.now(timezone.utc).isoformat(),"database_sha256":checksum}
+    archive=work/f"Bidzy-Backup-{datetime.now():%Y%m%d-%H%M%S}.bidzybackup"
+    with zipfile.ZipFile(archive,"w",zipfile.ZIP_DEFLATED) as bundle:
+        bundle.write(snapshot,"database/bidzy.db");bundle.writestr("manifest.json",json.dumps(manifest,indent=2))
+        if UPLOAD_DIR.exists():
+            for item in UPLOAD_DIR.rglob("*"):
+                if item.is_file(): bundle.write(item,f"uploads/{item.relative_to(UPLOAD_DIR).as_posix()}")
+    tasks.add_task(lambda:__import__('shutil').rmtree(work,ignore_errors=True))
+    return FileResponse(archive,filename=archive.name,media_type="application/octet-stream",background=tasks)
+
+@app.post("/api/admin/restore")
+async def restore_backup(backup:UploadFile=File(...),_:User=Depends(admin)):
+    if not backup.filename or not backup.filename.endswith(".bidzybackup"): raise HTTPException(status_code=400,detail="Select a valid .bidzybackup file")
+    raw=await backup.read()
+    if len(raw)>500*1024*1024: raise HTTPException(status_code=400,detail="Backup file is too large")
+    work=Path(tempfile.mkdtemp(prefix="bidzy-restore-"))
+    try:
+        archive=work/"restore.bidzybackup";archive.write_bytes(raw)
+        with zipfile.ZipFile(archive) as bundle:
+            names=set(bundle.namelist())
+            if "manifest.json" not in names or "database/bidzy.db" not in names: raise HTTPException(status_code=400,detail="Backup contents are incomplete")
+            manifest=json.loads(bundle.read("manifest.json"));database_bytes=bundle.read("database/bidzy.db")
+            if manifest.get("format")!="bidzy-backup-v1" or hashlib.sha256(database_bytes).hexdigest()!=manifest.get("database_sha256"): raise HTTPException(status_code=400,detail="Backup verification failed")
+            restored=work/"restored.db";restored.write_bytes(database_bytes)
+            source=sqlite3.connect(restored);target=sqlite3.connect(sqlite_database_path())
+            try: source.backup(target)
+            finally: target.close();source.close()
+            for name in names:
+                if name.startswith("uploads/") and not name.endswith("/"):
+                    relative=Path(name).relative_to("uploads");destination=UPLOAD_DIR/relative;destination.parent.mkdir(parents=True,exist_ok=True);destination.write_bytes(bundle.read(name))
+        return {"ok":True,"message":"Backup restored successfully. Restart the application before continuing."}
+    except (zipfile.BadZipFile,json.JSONDecodeError): raise HTTPException(status_code=400,detail="Backup file is damaged or invalid")
+    finally: __import__('shutil').rmtree(work,ignore_errors=True)
+
+DIST_DIR=PROJECT_DIR/"dist"
+if DIST_DIR.exists(): app.mount("/",StaticFiles(directory=str(DIST_DIR),html=True),name="desktop-app")

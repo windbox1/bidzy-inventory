@@ -1,5 +1,7 @@
 node_modules/
 dist/
+build/
+dist-desktop/
 .dev.vars
 .wrangler/
 __pycache__/
