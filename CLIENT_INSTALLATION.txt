@@ -1,0 +1,25 @@
+Bidzy Computers Limited - Desktop Inventory
+============================================
+
+1. Extract the ZIP file to a permanent folder.
+2. Double-click BidzyInventory.exe.
+3. Windows may show a protection notice because the application is not yet code-signed. Select More info, then Run anyway only when the file came directly from the authorized developer.
+4. On first launch, save the temporary administrator login displayed by the application.
+5. Each branch laptop must be configured with its Cloudflare URL, unique device name, exact branch name, and shared branch synchronization key.
+6. Completely close and reopen Bidzy Inventory after configuration.
+
+Branch names used by the system:
+- Obanikoro
+- Computer Village, Ikeja
+- ItemDA
+
+Synchronization behavior:
+- The application works offline and saves sales locally.
+- It synchronizes shortly after sign-in, every minute while open, and when internet access returns.
+- The circular sync button can also be used manually.
+- The CEO-only Cloud Overview displays consolidated stock, sales, branch users, and connected devices.
+
+Important:
+- Keep regular .bidzybackup files on a separate drive.
+- Never give the CEO cloud key to branch staff.
+- Do not run two independent sales laptops against the same branch inventory unless both remain online; designate one primary POS laptop per branch for dependable offline stock control.

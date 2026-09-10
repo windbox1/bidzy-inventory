@@ -232,10 +232,22 @@ def audit(db:Session,user_id:int,action:str,detail:str): db.add(AuditLog(user_id
 def queue_sync(db:Session,event_type:str,entity_id:str,branch_id:int|None,user_id:int,payload:dict):
     db.add(SyncOutbox(event_type=event_type,entity_id=entity_id,branch_id=branch_id,user_id=user_id,payload=json.dumps(payload,default=str,separators=(",",":"))))
 
+def normalize_login(value:str):
+    value=value.strip().lower()
+    return value if '@' in value else value.replace(' ', '').replace('-', '').replace('(', '').replace(')', '')
+
+def staff_phone(value:str):
+    phone=normalize_login(value)
+    digits=phone.removeprefix('+')
+    if not digits.isascii() or not digits.isdigit() or not 7<=len(digits)<=15:
+        raise HTTPException(status_code=422,detail="Enter a valid phone number (7–15 digits)")
+    return phone
+
+# Keep the existing unique login column for compatibility with accounts and backups.
 class LoginIn(BaseModel): email:str; password:str
 class ProfileIn(BaseModel): name:str=Field(min_length=2,max_length=100)
 class BranchIn(BaseModel): name:str=Field(min_length=2,max_length=120); address:str=Field(min_length=4,max_length=255)
-class UserIn(BaseModel): name:str; email:str; temporary_password:str=Field(min_length=8); role:Literal["manager","sales"]="sales"; branch_id:int
+class UserIn(BaseModel): name:str; phone:str; temporary_password:str=Field(min_length=8); role:Literal["manager","sales"]="sales"; branch_id:int
 class PasswordIn(BaseModel): current_password:str; new_password:str=Field(min_length=8)
 class ProductIn(BaseModel): name:str; sku:str; category:str; branch_id:int|None=None; stock:int=Field(ge=0); reorder_level:int=Field(ge=0,default=5); cost_price:Decimal=Field(gt=0); selling_price:Decimal=Field(gt=0)
 class SaleLine(BaseModel): product_id:int; quantity:int=Field(gt=0)
@@ -248,8 +260,8 @@ class SettingsIn(BaseModel): company_name:str=Field(min_length=2); owner_name:st
 def health(): return {"status":"ok","service":"Bidzy"}
 @app.post("/api/auth/login")
 def login(data:LoginIn,db:Session=Depends(get_db)):
-    user=db.scalar(select(User).where(User.email==data.email.lower()))
-    if not user or not pwd.verify(data.password,user.password_hash): raise HTTPException(status_code=401,detail="Invalid email or password")
+    user=db.scalar(select(User).where(User.email==normalize_login(data.email)))
+    if not user or not pwd.verify(data.password,user.password_hash): raise HTTPException(status_code=401,detail="Invalid phone number, email or password")
     audit(db,user.id,"login","Signed in");db.commit()
     branch=db.get(Branch,user.branch_id) if user.branch_id else None
     return {"access_token":token(user),"user":{"id":user.id,"name":user.name,"role":user.role,"branch_id":user.branch_id,"branch_name":branch.name if branch else "All branches","photo_url":user.photo_url,"must_change_password":user.must_change_password}}
@@ -276,11 +288,12 @@ def change_password(data:PasswordIn,user:User=Depends(current_user),db:Session=D
     return {"ok":True}
 @app.post("/api/users",status_code=201)
 def create_user(data:UserIn,owner:User=Depends(admin),db:Session=Depends(get_db)):
-    if db.scalar(select(User).where(User.email==data.email.lower())): raise HTTPException(status_code=409,detail="Email already exists")
+    phone=staff_phone(data.phone)
+    if db.scalar(select(User).where(User.email==phone)): raise HTTPException(status_code=409,detail="Phone number already exists")
     branch=db.get(Branch,data.branch_id)
     if not branch or not branch.active: raise HTTPException(status_code=400,detail="Select an active branch")
-    user=User(name=data.name,email=data.email.lower(),password_hash=pwd.hash(data.temporary_password),role=data.role,branch_id=data.branch_id,must_change_password=True)
-    db.add(user);audit(db,owner.id,"staff_created",f"Created {data.role} account for {data.email}");db.commit();db.refresh(user)
+    user=User(name=data.name,email=phone,password_hash=pwd.hash(data.temporary_password),role=data.role,branch_id=data.branch_id,must_change_password=True)
+    db.add(user);audit(db,owner.id,"staff_created",f"Created {data.role} account for {phone}");db.commit();db.refresh(user)
     return {"id":user.id,"name":user.name,"email":user.email,"role":user.role,"branch_id":user.branch_id,"branch_name":branch.name,"must_change_password":True}
 @app.get("/api/users")
 def list_users(_:User=Depends(admin),db:Session=Depends(get_db)):
@@ -383,7 +396,7 @@ def create_sale(data:SaleIn,user:User=Depends(current_user),db:Session=Depends(g
         product.stock-=item.quantity;db.add(SaleItem(sale_id=sale.id,product_id=product.id,quantity=item.quantity,unit_price=product.selling_price,unit_cost=product.cost_price))
     branch=db.get(Branch,sale.branch_id)
     customer=db.get(Customer,data.customer_id) if data.customer_id else None
-    queue_sync(db,"sale.completed",str(sale.id),sale.branch_id,user.id,{"sale_id":sale.id,"invoice_no":sale.receipt_no,"branch":branch.name if branch else "Unassigned","customer":customer.name if customer else "Walk-in customer","user":user.name,"role":user.role,"subtotal":sale.subtotal,"discount":sale.discount,"total":sale.total,"payment_method":sale.payment_method,"created_at":sale.created_at.isoformat(),"items":[{"product_id":product.id,"sku":product.sku,"name":product.name,"quantity":item.quantity,"unit_price":product.selling_price} for product,item in lines]})
+    queue_sync(db,"sale.completed",str(sale.id),sale.branch_id,user.id,{"sale_id":sale.id,"invoice_no":sale.receipt_no,"branch":branch.name if branch else "Unassigned","customer":customer.name if customer else "Walk-in customer","user":user.name,"role":user.role,"subtotal":sale.subtotal,"discount":sale.discount,"total":sale.total,"payment_method":sale.payment_method,"created_at":sale.created_at.isoformat(),"items":[{"product_id":product.id,"sku":product.sku,"name":product.name,"quantity":item.quantity,"unit_price":product.selling_price,"stock_after":product.stock} for product,item in lines]})
     audit(db,user.id,"sale_completed",f"{sale.receipt_no} total {sale.total}");db.commit();db.refresh(sale)
     return {"id":sale.id,"receipt_no":sale.receipt_no,"total":sale.total,"created_at":sale.created_at}
 @app.get("/api/sales")
@@ -408,7 +421,7 @@ def sale_detail(sale_id:int,db:Session=Depends(get_db),user:User=Depends(current
 def adjust(data:AdjustmentIn,owner:User=Depends(admin),db:Session=Depends(get_db)):
     product=db.scalar(select(Product).where(Product.id==data.product_id).with_for_update())
     if not product or (owner.role=="manager" and product.branch_id!=owner.branch_id) or product.stock+data.quantity_change<0: raise HTTPException(status_code=400,detail="Invalid stock adjustment")
-    product.stock+=data.quantity_change;row=StockAdjustment(**data.model_dump(),user_id=owner.id);db.add(row);db.flush();audit(db,owner.id,"stock_adjusted",f"{product.sku}: {data.quantity_change:+d}");db.commit();return {"ok":True,"id":row.id,"new_stock":product.stock}
+    product.stock+=data.quantity_change;row=StockAdjustment(**data.model_dump(),user_id=owner.id);db.add(row);db.flush();branch=db.get(Branch,product.branch_id);queue_sync(db,"stock.adjusted",str(row.id),product.branch_id,owner.id,{"adjustment_id":row.id,"sku":product.sku,"name":product.name,"branch":branch.name if branch else "Unassigned","quantity_change":data.quantity_change,"stock_after":product.stock,"reason":data.reason,"user":owner.name,"created_at":row.created_at.isoformat()});audit(db,owner.id,"stock_adjusted",f"{product.sku}: {data.quantity_change:+d}");db.commit();return {"ok":True,"id":row.id,"new_stock":product.stock}
 @app.post("/api/stock-adjustments/{adjustment_id}/photo")
 async def upload_adjustment_photo(adjustment_id:int,photo:UploadFile=File(...),owner:User=Depends(admin),db:Session=Depends(get_db)):
     row=db.get(StockAdjustment,adjustment_id)
@@ -487,6 +500,20 @@ def run_sync(user:User=Depends(current_user),db:Session=Depends(get_db)):
                 product.name=str(remote.get("name",product.name));product.category=str(remote.get("category",product.category));product.reorder_level=max(0,int(remote.get("reorder_level",product.reorder_level)));product.cost_price=Decimal(str(remote.get("cost_price",product.cost_price)));product.selling_price=Decimal(str(remote.get("selling_price",product.selling_price)))
     db.commit();remaining=db.scalar(select(func.count(SyncOutbox.id)).where(SyncOutbox.status!="synced")) or 0
     return {"ok":True,"synced":len(accepted),"products_received":pulled,"pending":remaining}
+
+def cloud_ceo_request(path:str):
+    cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");ceo_key=os.getenv("CEO_API_KEY","")
+    if not cloud_url or not ceo_key: raise HTTPException(status_code=400,detail="CEO cloud reporting is not configured on this laptop")
+    request_data=urllib.request.Request(f"{cloud_url}{path}",headers={"X-CEO-Key":ceo_key})
+    try:
+        with urllib.request.urlopen(request_data,timeout=20) as response: return json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc: raise HTTPException(status_code=502,detail="Cloud reporting credentials were rejected") from exc
+    except (urllib.error.URLError,TimeoutError,ValueError) as exc: raise HTTPException(status_code=503,detail="Cloud reporting is temporarily unavailable") from exc
+
+@app.get("/api/cloud/overview")
+def cloud_overview(start_date:str,end_date:str,_:User=Depends(admin)):
+    query=f"start={urllib.parse.quote(start_date)}&end={urllib.parse.quote(end_date)}"
+    return {"summary":cloud_ceo_request(f"/api/ceo/summary?{query}"),"sales":cloud_ceo_request(f"/api/ceo/sales?{query}").get("sales",[]),"inventory":cloud_ceo_request("/api/ceo/inventory").get("products",[]),"devices":cloud_ceo_request("/api/ceo/devices").get("devices",[])}
 @app.get("/api/reports/range")
 def range_report(start_date:str,end_date:str,owner:User=Depends(admin),db:Session=Depends(get_db)):
     stmt=select(Sale).where(func.date(Sale.created_at)>=start_date,func.date(Sale.created_at)<=end_date)

@@ -2,6 +2,7 @@ node_modules/
 dist/
 build/
 dist-desktop/
+*.zip
 .dev.vars
 .wrangler/
 __pycache__/
