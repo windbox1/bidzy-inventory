@@ -452,6 +452,7 @@ def report(owner:User=Depends(manager_or_admin),db:Session=Depends(get_db)):
     today=datetime.utcnow().date()
     stmt=select(Sale).where(func.date(Sale.created_at)==today)
     if owner.role=="manager": stmt=stmt.where(Sale.branch_id==owner.branch_id)
+    elif owner.role=="sales": stmt=stmt.where(Sale.user_id==owner.id)
     sales=db.scalars(stmt).all()
     return {"date":str(today),"transactions":len(sales),"revenue":sum((s.total for s in sales),Decimal("0")),"discounts":sum((s.discount for s in sales),Decimal("0")),"generated_for":owner.name}
 @app.get("/api/sync/status")
