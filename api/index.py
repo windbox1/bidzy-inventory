@@ -472,14 +472,14 @@ def run_sync(user:User=Depends(current_user),db:Session=Depends(get_db)):
     try:
         if rows:
             events=[{"id":row.id,"type":row.event_type,"entity_id":row.entity_id,"branch_id":row.branch_id,"device_id":os.getenv("DEVICE_ID","LOCAL-DEVICE"),"created_at":row.created_at.isoformat(),"payload":json.loads(row.payload)} for row in rows]
-            request_data=urllib.request.Request(f"{cloud_url}/api/sync/push",data=None if not events else json.dumps({"events":events}).encode(),headers={"Content-Type":"application/json","X-Sync-Key":api_key},method="POST")
+            request_data=urllib.request.Request(f"{cloud_url}/api/sync/push",data=None if not events else json.dumps({"events":events}).encode(),headers={"Content-Type":"application/json","X-Sync-Key":api_key,"User-Agent":"BidzyInventory/2.0"},method="POST")
             with urllib.request.urlopen(request_data,timeout=20) as response: result=json.loads(response.read().decode())
             accepted=set(result.get("accepted",[]))
         branch=db.get(Branch,user.branch_id) if user.branch_id else None
         branch_name=branch.name if branch else os.getenv("DEVICE_BRANCH","").strip()
         products=[]
         if branch_name:
-            product_request=urllib.request.Request(f"{cloud_url}/api/sync/products?branch={urllib.parse.quote(branch_name)}",headers={"X-Sync-Key":api_key})
+            product_request=urllib.request.Request(f"{cloud_url}/api/sync/products?branch={urllib.parse.quote(branch_name)}",headers={"X-Sync-Key":api_key,"User-Agent":"BidzyInventory/2.0"})
             with urllib.request.urlopen(product_request,timeout=20) as response: products=json.loads(response.read().decode()).get("products",[])
     except (urllib.error.URLError,TimeoutError,ValueError) as exc:
         for row in rows: row.attempts+=1;row.last_error=str(exc)[:255]
@@ -504,7 +504,7 @@ def run_sync(user:User=Depends(current_user),db:Session=Depends(get_db)):
 def cloud_ceo_request(path:str):
     cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");ceo_key=os.getenv("CEO_API_KEY","")
     if not cloud_url or not ceo_key: raise HTTPException(status_code=400,detail="CEO cloud reporting is not configured on this laptop")
-    request_data=urllib.request.Request(f"{cloud_url}{path}",headers={"X-CEO-Key":ceo_key})
+    request_data=urllib.request.Request(f"{cloud_url}{path}",headers={"X-CEO-Key":ceo_key,"User-Agent":"BidzyInventory/2.0"})
     try:
         with urllib.request.urlopen(request_data,timeout=20) as response: return json.loads(response.read().decode())
     except urllib.error.HTTPError as exc: raise HTTPException(status_code=502,detail="Cloud reporting credentials were rejected") from exc
