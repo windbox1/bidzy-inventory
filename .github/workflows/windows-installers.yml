@@ -24,7 +24,14 @@ jobs:
       - name: Build web application
         run: npm ci; npm run build
       - name: Install Python build dependencies
-        run: python -m pip install -r requirements.txt pyinstaller
+        shell: pwsh
+        run: |
+          if ('${{ matrix.architecture }}' -eq 'x86') {
+            python -m pip install fastapi pydantic python-jose bcrypt python-multipart uvicorn pywebview pyinstaller
+            python -m pip install --no-deps "sqlalchemy>=2.0.43,<3"
+          } else {
+            python -m pip install -r requirements.txt pyinstaller
+          }
       - name: Build desktop executable
         shell: pwsh
         run: |
