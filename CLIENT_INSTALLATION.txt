@@ -1,6 +1,17 @@
 Bidzy Computers Limited - Desktop Inventory
 ============================================
 
+STANDARD WINDOWS INSTALLATION
+1. Use BidzyInventory-Setup-x64.exe on normal 64-bit Windows computers.
+2. Use BidzyInventory-Setup-x86.exe only on a 32-bit Windows computer.
+3. Run setup and follow the prompts. It creates Start Menu and desktop shortcuts.
+4. To remove it, open Windows Settings > Apps > Installed apps > Bidzy Inventory > Uninstall.
+
+AUTOMATIC BACKUPS
+The app makes a local backup every 24 hours and keeps the latest 14 copies in:
+%LOCALAPPDATA%\BidzyInventory\automatic-backups
+Only the CEO can use manual Backup and Restore controls inside the application.
+
 1. Extract the ZIP file to a permanent folder.
 2. Double-click BidzyInventory.exe.
 3. Windows may show a protection notice because the application is not yet code-signed. Select More info, then Run anyway only when the file came directly from the authorized developer.

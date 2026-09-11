@@ -6,6 +6,12 @@ import time
 import traceback
 import urllib.request
 import ctypes
+import hashlib
+import json
+import shutil
+import sqlite3
+import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 ERROR_ALREADY_EXISTS=183
@@ -34,10 +40,38 @@ if not (app_data_dir()/"novastock.db").exists() and not os.getenv("ADMIN_PASSWOR
 def free_port():
     with socket.socket() as sock:sock.bind(("127.0.0.1",0));return sock.getsockname()[1]
 
+def automatic_backup_loop():
+    backup_dir=app_data_dir()/"automatic-backups";backup_dir.mkdir(parents=True,exist_ok=True)
+    try:ctypes.windll.kernel32.SetFileAttributesW(str(backup_dir),0x02)
+    except Exception:pass
+    while True:
+        try:
+            existing=sorted(backup_dir.glob("Bidzy-Auto-*.bidzybackup"),key=lambda p:p.stat().st_mtime,reverse=True)
+            due=not existing or time.time()-existing[0].stat().st_mtime>=24*60*60
+            database=app_data_dir()/"novastock.db"
+            if due and database.exists():
+                work=app_data_dir()/"backup-work";work.mkdir(exist_ok=True);snapshot=work/"bidzy.db"
+                source=sqlite3.connect(database);target=sqlite3.connect(snapshot)
+                try:source.backup(target)
+                finally:target.close();source.close()
+                checksum=hashlib.sha256(snapshot.read_bytes()).hexdigest();archive=backup_dir/f"Bidzy-Auto-{datetime.now():%Y%m%d-%H%M%S}.bidzybackup"
+                with zipfile.ZipFile(archive,"w",zipfile.ZIP_DEFLATED) as bundle:
+                    bundle.write(snapshot,"database/bidzy.db");bundle.writestr("manifest.json",json.dumps({"format":"bidzy-backup-v1","created_at":datetime.now(timezone.utc).isoformat(),"database_sha256":checksum,"automatic":True},indent=2))
+                    uploads=app_data_dir()/"uploads"
+                    if uploads.exists():
+                        for item in uploads.rglob("*"):
+                            if item.is_file():bundle.write(item,f"uploads/{item.relative_to(uploads).as_posix()}")
+                shutil.rmtree(work,ignore_errors=True)
+                for old in sorted(backup_dir.glob("Bidzy-Auto-*.bidzybackup"),key=lambda p:p.stat().st_mtime,reverse=True)[14:]:old.unlink(missing_ok=True)
+        except Exception:
+            (app_data_dir()/"backup-error.log").write_text(traceback.format_exc(),encoding="utf-8")
+        time.sleep(6*60*60)
+
 def main():
     import uvicorn
     import webview
     from api.index import app
+    threading.Thread(target=automatic_backup_loop,daemon=True).start()
     port=free_port();server=uvicorn.Server(uvicorn.Config(app,host="127.0.0.1",port=port,log_level="warning"))
     server_thread=threading.Thread(target=server.run,daemon=True);server_thread.start()
     url=f"http://127.0.0.1:{port}"

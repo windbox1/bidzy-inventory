@@ -1,0 +1,47 @@
+name: Build Windows installers
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  windows:
+    strategy:
+      matrix:
+        architecture: [x64, x86]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.architecture }}
+      - name: Build web application
+        run: npm ci; npm run build
+      - name: Install Python build dependencies
+        run: python -m pip install -r requirements.txt pyinstaller
+      - name: Build desktop executable
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean desktop.spec
+          if ('${{ matrix.architecture }}' -eq 'x86') {
+            New-Item -ItemType Directory -Force dist-desktop-x86 | Out-Null
+            Copy-Item dist\BidzyInventory.exe dist-desktop-x86\BidzyInventory.exe
+          }
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+      - name: Compile installer
+        shell: pwsh
+        run: |
+          $script = if ('${{ matrix.architecture }}' -eq 'x86') { 'installer\BidzyInventory-x86.iss' } else { 'installer\BidzyInventory-x64.iss' }
+          & 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' $script
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BidzyInventory-Setup-${{ matrix.architecture }}
+          path: installer-output/*.exe
+          if-no-files-found: error

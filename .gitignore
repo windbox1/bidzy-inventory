@@ -2,6 +2,9 @@ node_modules/
 dist/
 build/
 dist-desktop/
+dist-desktop-x86/
+installer-output/
+*.bidzybackup
 *.zip
 .dev.vars
 .wrangler/
