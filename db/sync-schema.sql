@@ -56,8 +56,25 @@ CREATE TABLE IF NOT EXISTS cloud_stock_movements (
   received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS device_registry (
+  device_id TEXT PRIMARY KEY,
+  device_name TEXT NOT NULL DEFAULT '',
+  branch_name TEXT NOT NULL DEFAULT 'Unassigned',
+  architecture TEXT NOT NULL DEFAULT '',
+  app_version TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','disabled')),
+  first_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  approved_at TEXT,
+  approved_by TEXT
+);
+
+INSERT OR IGNORE INTO device_registry(device_id,status,first_seen,last_seen)
+SELECT device_id,'approved',MIN(received_at),MAX(received_at) FROM sync_events GROUP BY device_id;
+
 CREATE INDEX IF NOT EXISTS idx_sync_events_device_received ON sync_events(device_id,received_at);
 CREATE INDEX IF NOT EXISTS idx_cloud_sales_sold_at ON cloud_sales(sold_at);
 CREATE INDEX IF NOT EXISTS idx_cloud_sales_branch_sold ON cloud_sales(branch_name,sold_at);
 CREATE INDEX IF NOT EXISTS idx_cloud_products_branch ON cloud_products(branch_name,name);
 CREATE INDEX IF NOT EXISTS idx_cloud_stock_branch_sku ON cloud_stock_movements(branch_name,sku);
+CREATE INDEX IF NOT EXISTS idx_device_registry_status ON device_registry(status,last_seen);

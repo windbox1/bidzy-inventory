@@ -2,6 +2,8 @@ import json
 import os
 import hashlib
 import sqlite3
+import struct
+import subprocess
 import sys
 import tempfile
 import urllib.error
@@ -31,6 +33,7 @@ DATA_DIR=Path(os.getenv("BIDZY_DATA_DIR",Path(__file__).resolve().parent.parent)
 default_database_url="sqlite:////tmp/bidzy-demo.db" if os.getenv("VERCEL") else f"sqlite:///{(DATA_DIR/'novastock.db').as_posix()}"
 DATABASE_URL=os.getenv("DATABASE_URL",default_database_url).replace("postgres://","postgresql+psycopg://",1)
 SECRET=os.getenv("JWT_SECRET","local-development-secret-change-me")
+APP_VERSION=os.getenv("BIDZY_APP_VERSION","2.3.0")
 UPLOAD_DIR=Path("/tmp/bidzy-uploads") if os.getenv("VERCEL") else DATA_DIR/"uploads"
 UPLOAD_DIR.mkdir(parents=True,exist_ok=True)
 engine=create_engine(DATABASE_URL,connect_args={"check_same_thread":False} if DATABASE_URL.startswith("sqlite") else {},pool_pre_ping=True)
@@ -255,6 +258,7 @@ class SaleIn(BaseModel): customer_id:int|None=None; discount:Decimal=Field(ge=0,
 class AdjustmentIn(BaseModel): product_id:int; quantity_change:int; reason:Literal["received","damaged","returned","correction"]; note:str=""
 class CustomerIn(BaseModel): name:str=Field(min_length=2); phone:str=""; email:str=""
 class SettingsIn(BaseModel): company_name:str=Field(min_length=2); owner_name:str=""; address:str=""; phone:str=""; email:str=""; receipt_footer:str="Thank you for your patronage."; low_stock_email:bool=True
+class DeviceStatusIn(BaseModel): status:Literal["approved","disabled"]
 
 @app.get("/api/health")
 def health(): return {"status":"ok","service":"Bidzy"}
@@ -461,7 +465,7 @@ def sync_status(user:User=Depends(current_user),db:Session=Depends(get_db)):
     if user.role!="admin": stmt=stmt.where(SyncOutbox.branch_id==user.branch_id)
     rows=db.scalars(stmt).all();pending=[row for row in rows if row.status!="synced"]
     last_synced=max((row.synced_at for row in rows if row.synced_at),default=None)
-    return {"configured":bool(os.getenv("CLOUD_SYNC_URL") and os.getenv("SYNC_API_KEY")),"device_id":os.getenv("DEVICE_ID","LOCAL-DEVICE"),"pending":len(pending),"failed":sum(1 for row in pending if row.attempts>0),"last_synced":last_synced}
+    return {"configured":bool(os.getenv("CLOUD_SYNC_URL") and os.getenv("SYNC_API_KEY")),"device_id":os.getenv("DEVICE_ID","LOCAL-DEVICE"),"device_status":os.getenv("DEVICE_APPROVAL_STATUS","unknown"),"pending":len(pending),"failed":sum(1 for row in pending if row.attempts>0),"last_synced":last_synced}
 @app.post("/api/sync/run")
 def run_sync(user:User=Depends(current_user),db:Session=Depends(get_db)):
     cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");api_key=os.getenv("SYNC_API_KEY","")
@@ -471,17 +475,30 @@ def run_sync(user:User=Depends(current_user),db:Session=Depends(get_db)):
     rows=db.scalars(stmt.order_by(SyncOutbox.created_at).limit(100)).all()
     accepted:set[str]=set()
     try:
-        if rows:
-            events=[{"id":row.id,"type":row.event_type,"entity_id":row.entity_id,"branch_id":row.branch_id,"device_id":os.getenv("DEVICE_ID","LOCAL-DEVICE"),"created_at":row.created_at.isoformat(),"payload":json.loads(row.payload)} for row in rows]
-            request_data=urllib.request.Request(f"{cloud_url}/api/sync/push",data=None if not events else json.dumps({"events":events}).encode(),headers={"Content-Type":"application/json","X-Sync-Key":api_key,"User-Agent":"BidzyInventory/2.0"},method="POST")
-            with urllib.request.urlopen(request_data,timeout=20) as response: result=json.loads(response.read().decode())
-            accepted=set(result.get("accepted",[]))
+        device_id=os.getenv("DEVICE_ID","LOCAL-DEVICE")
         branch=db.get(Branch,user.branch_id) if user.branch_id else None
         branch_name=branch.name if branch else os.getenv("DEVICE_BRANCH","").strip()
+        device_details={"device_id":device_id,"device_name":os.getenv("COMPUTERNAME",device_id),"branch":branch_name,"architecture":"x86" if struct.calcsize("P")==4 else "x64","app_version":APP_VERSION}
+        registration=urllib.request.Request(f"{cloud_url}/api/device/register",data=json.dumps(device_details).encode(),headers={"Content-Type":"application/json","X-Sync-Key":api_key,"User-Agent":f"BidzyInventory/{APP_VERSION}"},method="POST")
+        with urllib.request.urlopen(registration,timeout=20) as response: registration_result=json.loads(response.read().decode())
+        os.environ["DEVICE_APPROVAL_STATUS"]=str(registration_result.get("status","unknown"))
+        if registration_result.get("status")!="approved": raise HTTPException(status_code=403,detail="This laptop is awaiting CEO approval" if registration_result.get("status")!="disabled" else "This laptop has been disabled by the CEO")
+        device_headers={"Content-Type":"application/json","X-Sync-Key":api_key,"X-Device-Name":device_details["device_name"],"X-Architecture":device_details["architecture"],"X-App-Version":APP_VERSION,"User-Agent":f"BidzyInventory/{APP_VERSION}"}
+        if rows:
+            events=[{"id":row.id,"type":row.event_type,"entity_id":row.entity_id,"branch_id":row.branch_id,"device_id":device_id,"created_at":row.created_at.isoformat(),"payload":json.loads(row.payload)} for row in rows]
+            request_data=urllib.request.Request(f"{cloud_url}/api/sync/push",data=json.dumps({"events":events}).encode(),headers=device_headers,method="POST")
+            with urllib.request.urlopen(request_data,timeout=20) as response: result=json.loads(response.read().decode())
+            accepted=set(result.get("accepted",[]))
         products=[]
         if branch_name:
-            product_request=urllib.request.Request(f"{cloud_url}/api/sync/products?branch={urllib.parse.quote(branch_name)}",headers={"X-Sync-Key":api_key,"User-Agent":"BidzyInventory/2.0"})
+            product_request=urllib.request.Request(f"{cloud_url}/api/sync/products?branch={urllib.parse.quote(branch_name)}",headers={**device_headers,"X-Device-Id":device_id})
             with urllib.request.urlopen(product_request,timeout=20) as response: products=json.loads(response.read().decode()).get("products",[])
+    except HTTPException: raise
+    except urllib.error.HTTPError as exc:
+        try: detail=json.loads(exc.read().decode()).get("detail","Cloud synchronization was rejected")
+        except Exception: detail="Cloud synchronization was rejected"
+        if exc.code==403: os.environ["DEVICE_APPROVAL_STATUS"]="disabled" if "disabled" in detail.lower() else "pending"
+        raise HTTPException(status_code=exc.code,detail=detail) from exc
     except (urllib.error.URLError,TimeoutError,ValueError) as exc:
         for row in rows: row.attempts+=1;row.last_error=str(exc)[:255]
         db.commit();raise HTTPException(status_code=503,detail="Cloud synchronization is temporarily unavailable")
@@ -511,10 +528,49 @@ def cloud_ceo_request(path:str):
     except urllib.error.HTTPError as exc: raise HTTPException(status_code=502,detail="Cloud reporting credentials were rejected") from exc
     except (urllib.error.URLError,TimeoutError,ValueError) as exc: raise HTTPException(status_code=503,detail="Cloud reporting is temporarily unavailable") from exc
 
+def cloud_ceo_write(path:str,payload:dict):
+    cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");ceo_key=os.getenv("CEO_API_KEY","")
+    if not cloud_url or not ceo_key: raise HTTPException(status_code=400,detail="CEO cloud reporting is not configured on this laptop")
+    request_data=urllib.request.Request(f"{cloud_url}{path}",data=json.dumps(payload).encode(),headers={"Content-Type":"application/json","X-CEO-Key":ceo_key,"User-Agent":f"BidzyInventory/{APP_VERSION}"},method="PATCH")
+    try:
+        with urllib.request.urlopen(request_data,timeout=20) as response:return json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc: raise HTTPException(status_code=exc.code,detail="Cloud device update was rejected") from exc
+    except (urllib.error.URLError,TimeoutError,ValueError) as exc: raise HTTPException(status_code=503,detail="Cloud device management is temporarily unavailable") from exc
+
 @app.get("/api/cloud/overview")
 def cloud_overview(start_date:str,end_date:str,_:User=Depends(admin)):
     query=f"start={urllib.parse.quote(start_date)}&end={urllib.parse.quote(end_date)}"
     return {"summary":cloud_ceo_request(f"/api/ceo/summary?{query}"),"sales":cloud_ceo_request(f"/api/ceo/sales?{query}").get("sales",[]),"inventory":cloud_ceo_request("/api/ceo/inventory").get("products",[]),"devices":cloud_ceo_request("/api/ceo/devices").get("devices",[])}
+@app.get("/api/cloud/devices")
+def cloud_devices(_:User=Depends(admin)): return cloud_ceo_request("/api/ceo/devices")
+@app.patch("/api/cloud/devices/{device_id}")
+def cloud_device_status(device_id:str,data:DeviceStatusIn,owner:User=Depends(admin),db:Session=Depends(get_db)):
+    result=cloud_ceo_write(f"/api/ceo/devices/{urllib.parse.quote(device_id,safe='')}",data.model_dump());audit(db,owner.id,"device_status_changed",f"{device_id}: {data.status}");db.commit();return result
+
+def version_tuple(value:str): return tuple(int(part) if part.isdigit() else 0 for part in value.split(".")[:4])
+@app.get("/api/update/status")
+def update_status(_:User=Depends(current_user)):
+    cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/")
+    if not cloud_url:return {"current_version":APP_VERSION,"available":False,"configured":False}
+    try:
+        request_data=urllib.request.Request(f"{cloud_url}/api/app/version",headers={"User-Agent":f"BidzyInventory/{APP_VERSION}"})
+        with urllib.request.urlopen(request_data,timeout=12) as response:manifest=json.loads(response.read().decode())
+        architecture="x86" if struct.calcsize("P")==4 else "x64";package=manifest.get(architecture,{})
+        return {"current_version":APP_VERSION,"latest_version":str(manifest.get("version",APP_VERSION)),"architecture":architecture,"available":version_tuple(str(manifest.get("version",APP_VERSION)))>version_tuple(APP_VERSION) and bool(package.get("url") and package.get("sha256")),"configured":bool(package.get("url") and package.get("sha256"))}
+    except Exception:return {"current_version":APP_VERSION,"available":False,"configured":False}
+@app.post("/api/update/install")
+def install_update(tasks:BackgroundTasks,_:User=Depends(current_user)):
+    cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");architecture="x86" if struct.calcsize("P")==4 else "x64"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"{cloud_url}/api/app/version",headers={"User-Agent":f"BidzyInventory/{APP_VERSION}"}),timeout=12) as response:manifest=json.loads(response.read().decode())
+        package=manifest[architecture];url=str(package["url"]);expected=str(package["sha256"]).upper()
+        if not url.startswith("https://"):raise ValueError("Update URL must use HTTPS")
+        destination=DATA_DIR/f"BidzyInventory-Update-{architecture}.exe"
+        with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":f"BidzyInventory/{APP_VERSION}"}),timeout=120) as response:destination.write_bytes(response.read())
+        if hashlib.sha256(destination.read_bytes()).hexdigest().upper()!=expected:destination.unlink(missing_ok=True);raise ValueError("Update verification failed")
+        tasks.add_task(lambda:subprocess.Popen([str(destination),"/VERYSILENT","/CLOSEAPPLICATIONS","/RESTARTAPPLICATIONS"],close_fds=True))
+        return {"ok":True,"message":"The verified update installer is starting. Approve the Windows prompt if it appears."}
+    except Exception as exc:raise HTTPException(status_code=503,detail=f"The update could not be installed: {exc}") from exc
 @app.get("/api/reports/range")
 def range_report(start_date:str,end_date:str,owner:User=Depends(admin),db:Session=Depends(get_db)):
     stmt=select(Sale).where(func.date(Sale.created_at)>=start_date,func.date(Sale.created_at)<=end_date)

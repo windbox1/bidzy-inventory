@@ -1,18 +1,36 @@
 import {Hono} from 'hono'
 
-type Env={DB:D1Database;SYNC_API_KEY:string;CEO_API_KEY:string}
+type Env={DB:D1Database;SYNC_API_KEY:string;CEO_API_KEY:string;APP_VERSION?:string;UPDATE_X64_URL?:string;UPDATE_X64_SHA256?:string;UPDATE_X86_URL?:string;UPDATE_X86_SHA256?:string}
 type SyncEvent={id:string;type:string;entity_id:string;branch_id:number|null;device_id:string;created_at:string;payload:Record<string,unknown>}
 const app=new Hono<{Bindings:Env}>()
 const denied=(c:any)=>c.json({detail:'Invalid synchronization credentials'},401)
 const validKey=(actual:string|undefined,expected:string|undefined)=>Boolean(actual&&expected&&actual===expected)
 
+async function registerDevice(c:any,deviceId:string,branch:string,deviceName:string,architecture:string,appVersion:string){
+  await c.env.DB.prepare("INSERT INTO device_registry(device_id,device_name,branch_name,architecture,app_version,status) VALUES(?1,?2,?3,?4,?5,'pending') ON CONFLICT(device_id) DO UPDATE SET device_name=excluded.device_name,architecture=excluded.architecture,app_version=excluded.app_version,last_seen=CURRENT_TIMESTAMP").bind(deviceId,deviceName,branch||'Unassigned',architecture,appVersion).run()
+  return await c.env.DB.prepare('SELECT * FROM device_registry WHERE device_id=?1').bind(deviceId).first()
+}
+const deviceDenied=(c:any,status:string)=>c.json({detail:status==='disabled'?'This laptop has been disabled by the CEO':'This laptop is awaiting CEO approval',device_status:status},403)
+
 app.get('/api/health',c=>c.json({status:'ok',service:'Bidzy synchronization service'}))
+app.get('/api/app/version',c=>c.json({version:c.env.APP_VERSION||'2.3.0',x64:{url:c.env.UPDATE_X64_URL||'',sha256:c.env.UPDATE_X64_SHA256||''},x86:{url:c.env.UPDATE_X86_URL||'',sha256:c.env.UPDATE_X86_SHA256||''}}))
+
+app.post('/api/device/register',async c=>{
+  if(!validKey(c.req.header('X-Sync-Key'),c.env.SYNC_API_KEY))return denied(c)
+  const body=await c.req.json<any>(),deviceId=String(body.device_id||'').trim()
+  if(!deviceId)return c.json({detail:'Device ID is required'},400)
+  const device=await registerDevice(c,deviceId,String(body.branch||''),String(body.device_name||''),String(body.architecture||''),String(body.app_version||''))
+  return c.json({device_id:device.device_id,status:device.status,branch:device.branch_name,last_seen:device.last_seen})
+})
 
 app.post('/api/sync/push',async c=>{
   if(!validKey(c.req.header('X-Sync-Key'),c.env.SYNC_API_KEY))return denied(c)
   const body=await c.req.json<{events?:SyncEvent[]}>()
   if(!Array.isArray(body.events)||body.events.length===0)return c.json({accepted:[]})
   if(body.events.length>100)return c.json({detail:'A synchronization batch cannot exceed 100 events'},400)
+  const first=body.events[0],branch=String(first?.payload?.branch||'')
+  const device=await registerDevice(c,first.device_id,branch,c.req.header('X-Device-Name')||'',c.req.header('X-Architecture')||'',c.req.header('X-App-Version')||'')
+  if(device.status!=='approved')return deviceDenied(c,device.status)
   const accepted:string[]=[]
   for(const event of body.events){
     if(!event?.id||!event.type||!event.device_id||!event.payload)continue
@@ -31,6 +49,10 @@ app.get('/api/sync/products',async c=>{
   if(!validKey(c.req.header('X-Sync-Key'),c.env.SYNC_API_KEY))return denied(c)
   const branch=c.req.query('branch')?.trim()
   if(!branch)return c.json({detail:'Branch is required'},400)
+  const deviceId=c.req.header('X-Device-Id')||''
+  if(!deviceId)return c.json({detail:'Device ID is required'},400)
+  const device=await registerDevice(c,deviceId,branch,c.req.header('X-Device-Name')||'',c.req.header('X-Architecture')||'',c.req.header('X-App-Version')||'')
+  if(device.status!=='approved')return deviceDenied(c,device.status)
   const result=await c.env.DB.prepare('SELECT p.local_product_id AS product_id,p.sku,p.name,p.category,p.branch_name AS branch,MAX(0,p.stock+COALESCE(SUM(m.quantity_change),0)) AS stock,p.reorder_level,p.cost_price,p.selling_price,p.updated_at FROM cloud_products p LEFT JOIN cloud_stock_movements m ON m.branch_name=p.branch_name AND m.sku=p.sku WHERE p.branch_name=?1 GROUP BY p.branch_name,p.sku ORDER BY p.name').bind(branch).all()
   return c.json({products:result.results})
 })
@@ -64,8 +86,17 @@ app.get('/api/ceo/inventory',async c=>{
 
 app.get('/api/ceo/devices',async c=>{
   if(!validKey(c.req.header('X-CEO-Key'),c.env.CEO_API_KEY))return c.json({detail:'CEO access required'},401)
-  const result=await c.env.DB.prepare('SELECT device_id,MAX(received_at) AS last_seen,COUNT(*) AS events FROM sync_events GROUP BY device_id ORDER BY device_id').all()
+  const result=await c.env.DB.prepare("SELECT d.device_id,d.device_name,d.branch_name AS branch,d.architecture,d.app_version,d.status,d.first_seen,d.last_seen,d.approved_at,COUNT(e.id) AS events FROM device_registry d LEFT JOIN sync_events e ON e.device_id=d.device_id GROUP BY d.device_id ORDER BY CASE d.status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END,d.last_seen DESC").all()
   return c.json({devices:result.results})
+})
+
+app.patch('/api/ceo/devices/:deviceId',async c=>{
+  if(!validKey(c.req.header('X-CEO-Key'),c.env.CEO_API_KEY))return c.json({detail:'CEO access required'},401)
+  const body=await c.req.json<{status?:string}>(),next=String(body.status||'')
+  if(!['approved','disabled'].includes(next))return c.json({detail:'Status must be approved or disabled'},400)
+  const result=await c.env.DB.prepare("UPDATE device_registry SET status=?1,approved_at=CASE WHEN ?1='approved' THEN CURRENT_TIMESTAMP ELSE approved_at END,approved_by='CEO' WHERE device_id=?2").bind(next,c.req.param('deviceId')).run()
+  if(!result.meta.changes)return c.json({detail:'Device not found'},404)
+  return c.json({ok:true,status:next})
 })
 
 app.all('*',c=>c.json({detail:'Route not found'},404))
