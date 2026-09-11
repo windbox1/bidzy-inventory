@@ -13,7 +13,13 @@ async function registerDevice(c:any,deviceId:string,branch:string,deviceName:str
 const deviceDenied=(c:any,status:string)=>c.json({detail:status==='disabled'?'This laptop has been disabled by the CEO':'This laptop is awaiting CEO approval',device_status:status},403)
 
 app.get('/api/health',c=>c.json({status:'ok',service:'Bidzy synchronization service'}))
-app.get('/api/app/version',c=>c.json({version:c.env.APP_VERSION||'2.3.0',x64:{url:c.env.UPDATE_X64_URL||'',sha256:c.env.UPDATE_X64_SHA256||''},x86:{url:c.env.UPDATE_X86_URL||'',sha256:c.env.UPDATE_X86_SHA256||''}}))
+app.get('/api/app/version',async c=>{
+  const version=c.env.APP_VERSION||'2.3.0',base=`https://github.com/windbox1/bidzy-inventory/releases/download/v${version}`
+  const x64Url=c.env.UPDATE_X64_URL||`${base}/BidzyInventory-Setup-x64.exe`,x86Url=c.env.UPDATE_X86_URL||`${base}/BidzyInventory-Setup-x86.exe`
+  const readHash=async(url:string,configured?:string)=>configured||await fetch(`${url}.sha256`).then(r=>r.ok?r.text():'').then(v=>v.trim().split(/\s+/)[0]).catch(()=>'')
+  const [x64Hash,x86Hash]=await Promise.all([readHash(x64Url,c.env.UPDATE_X64_SHA256),readHash(x86Url,c.env.UPDATE_X86_SHA256)])
+  return c.json({version,x64:{url:x64Url,sha256:x64Hash},x86:{url:x86Url,sha256:x86Hash}})
+})
 
 app.post('/api/device/register',async c=>{
   if(!validKey(c.req.header('X-Sync-Key'),c.env.SYNC_API_KEY))return denied(c)
