@@ -62,6 +62,8 @@ CREATE TABLE IF NOT EXISTS device_registry (
   branch_name TEXT NOT NULL DEFAULT 'Unassigned',
   architecture TEXT NOT NULL DEFAULT '',
   app_version TEXT NOT NULL DEFAULT '',
+  credential_hash TEXT,
+  activation_code TEXT,
   status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','disabled')),
   first_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,

@@ -16,15 +16,9 @@ This Worker stores the reporting copy of branch products and completed sales. Br
 
 ## Configure each branch laptop
 
-Set these private environment values before packaging the desktop application:
+Version 2.5.0 and later require no manual Cloudflare configuration. Each installation automatically creates a unique device ID, private device credential, and six-digit activation code, then connects to the Bidzy synchronization Worker.
 
-```text
-CLOUD_SYNC_URL=https://bidzy-sync.<account>.workers.dev
-DEVICE_ID=OBANIKORO-POS-01
-SYNC_API_KEY=<the private synchronization key>
-```
-
-Give every physical laptop a different `DEVICE_ID`. Examples are `OBANIKORO-POS-01`, `COMPUTER-VILLAGE-POS-01`, and `ITEMDA-POS-01`.
+The CEO matches the activation code in **Registered Laptops**, assigns the correct branch, and approves the installation. The device can synchronize only after approval. Older installations using `SYNC_API_KEY` remain supported during migration.
 
 Never commit real synchronization or CEO keys to GitHub. The CEO key must not be installed on branch laptops.
 
@@ -32,6 +26,8 @@ Never commit real synchronization or CEO keys to GitHub. The CEO key must not be
 
 - Every event has a UUID and is accepted idempotently, so retrying cannot duplicate a sale.
 - Upload batches are limited to 100 events.
+- Device credentials are stored in Cloudflare only as SHA-256 hashes.
+- An approved device can download staff accounts and products only for its assigned branch.
 - Branch applications retain unacknowledged events locally and retry later.
 - `/api/ceo/summary`, `/api/ceo/sales`, and `/api/ceo/export` require the separate CEO key.
 - The cloud database is a reporting copy. Full branch recovery still uses the local encrypted backup feature.

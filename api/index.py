@@ -33,7 +33,7 @@ DATA_DIR=Path(os.getenv("BIDZY_DATA_DIR",Path(__file__).resolve().parent.parent)
 default_database_url="sqlite:////tmp/bidzy-demo.db" if os.getenv("VERCEL") else f"sqlite:///{(DATA_DIR/'novastock.db').as_posix()}"
 DATABASE_URL=os.getenv("DATABASE_URL",default_database_url).replace("postgres://","postgresql+psycopg://",1)
 SECRET=os.getenv("JWT_SECRET","local-development-secret-change-me")
-APP_VERSION=os.getenv("BIDZY_APP_VERSION","2.4.0")
+APP_VERSION=os.getenv("BIDZY_APP_VERSION","2.5.0")
 UPLOAD_DIR=Path("/tmp/bidzy-uploads") if os.getenv("VERCEL") else DATA_DIR/"uploads"
 UPLOAD_DIR.mkdir(parents=True,exist_ok=True)
 engine=create_engine(DATABASE_URL,connect_args={"check_same_thread":False} if DATABASE_URL.startswith("sqlite") else {},pool_pre_ping=True)
@@ -240,16 +240,19 @@ def queue_user_sync(db:Session,user:User,actor_id:int):
     queue_sync(db,"user.upserted",user.email,user.branch_id,actor_id,{"login":user.email,"name":user.name,"password_hash":user.password_hash,"role":user.role,"branch":branch.name if branch else "Unassigned","active":bool(user.active and user.deleted_at is None),"must_change_password":user.must_change_password})
 
 def device_identity():
-    return {"device_id":os.getenv("DEVICE_ID","LOCAL-DEVICE"),"device_name":os.getenv("COMPUTERNAME","Bidzy laptop"),"architecture":"x86" if struct.calcsize("P")==4 else "x64","app_version":APP_VERSION}
+    return {"device_id":os.getenv("DEVICE_ID","LOCAL-DEVICE"),"device_credential":os.getenv("DEVICE_CREDENTIAL",""),"activation_code":os.getenv("DEVICE_ACTIVATION_CODE",""),"device_name":os.getenv("COMPUTERNAME","Bidzy laptop"),"architecture":"x86" if struct.calcsize("P")==4 else "x64","app_version":APP_VERSION}
+
+def device_headers(device:dict,api_key:str=""):
+    return {"X-Sync-Key":api_key,"X-Device-Credential":device.get("device_credential",""),"X-Device-Id":device["device_id"],"X-Device-Name":device["device_name"],"X-Architecture":device["architecture"],"X-App-Version":APP_VERSION,"User-Agent":f"BidzyInventory/{APP_VERSION}"}
 
 def fetch_cloud_account(login:str):
     cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");api_key=os.getenv("SYNC_API_KEY","")
-    if not cloud_url or not api_key:return None
-    device=device_identity();headers={"X-Sync-Key":api_key,"X-Device-Id":device["device_id"],"X-Device-Name":device["device_name"],"X-Architecture":device["architecture"],"X-App-Version":APP_VERSION,"User-Agent":f"BidzyInventory/{APP_VERSION}"}
+    if not cloud_url or not (api_key or os.getenv("DEVICE_CREDENTIAL")):return None
+    device=device_identity();headers=device_headers(device,api_key)
     registration=urllib.request.Request(f"{cloud_url}/api/device/register",data=json.dumps({**device,"branch":""}).encode(),headers={**headers,"Content-Type":"application/json"},method="POST")
     with urllib.request.urlopen(registration,timeout=12) as response:status_result=json.loads(response.read().decode())
     os.environ["DEVICE_APPROVAL_STATUS"]=str(status_result.get("status","unknown"))
-    if status_result.get("status")!="approved":raise HTTPException(status_code=403,detail="This laptop is awaiting CEO approval" if status_result.get("status")!="disabled" else "This laptop has been disabled by the CEO")
+    if status_result.get("status")!="approved":raise HTTPException(status_code=403,detail=f"This laptop is awaiting CEO approval. Activation code: {device.get('activation_code','')}" if status_result.get("status")!="disabled" else "This laptop has been disabled by the CEO")
     request_data=urllib.request.Request(f"{cloud_url}/api/sync/account?login={urllib.parse.quote(login)}",headers=headers)
     with urllib.request.urlopen(request_data,timeout=12) as response:return json.loads(response.read().decode()).get("account")
 
@@ -276,7 +279,7 @@ class SaleIn(BaseModel): customer_id:int|None=None; discount:Decimal=Field(ge=0,
 class AdjustmentIn(BaseModel): product_id:int; quantity_change:int; reason:Literal["received","damaged","returned","correction"]; note:str=""
 class CustomerIn(BaseModel): name:str=Field(min_length=2); phone:str=""; email:str=""
 class SettingsIn(BaseModel): company_name:str=Field(min_length=2); owner_name:str=""; address:str=""; phone:str=""; email:str=""; receipt_footer:str="Thank you for your patronage."; low_stock_email:bool=True
-class DeviceStatusIn(BaseModel): status:Literal["approved","disabled"]
+class DeviceStatusIn(BaseModel): status:Literal["approved","disabled"]; branch:str|None=None
 
 @app.get("/api/health")
 def health(): return {"status":"ok","service":"Bidzy"}
@@ -499,11 +502,11 @@ def sync_status(user:User=Depends(current_user),db:Session=Depends(get_db)):
     if user.role!="admin": stmt=stmt.where(SyncOutbox.branch_id==user.branch_id)
     rows=db.scalars(stmt).all();pending=[row for row in rows if row.status!="synced"]
     last_synced=max((row.synced_at for row in rows if row.synced_at),default=None)
-    return {"configured":bool(os.getenv("CLOUD_SYNC_URL") and os.getenv("SYNC_API_KEY")),"device_id":os.getenv("DEVICE_ID","LOCAL-DEVICE"),"device_status":os.getenv("DEVICE_APPROVAL_STATUS","unknown"),"pending":len(pending),"failed":sum(1 for row in pending if row.attempts>0),"last_synced":last_synced}
+    return {"configured":bool(os.getenv("CLOUD_SYNC_URL") and (os.getenv("DEVICE_CREDENTIAL") or os.getenv("SYNC_API_KEY"))),"device_id":os.getenv("DEVICE_ID","LOCAL-DEVICE"),"activation_code":os.getenv("DEVICE_ACTIVATION_CODE",""),"device_status":os.getenv("DEVICE_APPROVAL_STATUS","unknown"),"pending":len(pending),"failed":sum(1 for row in pending if row.attempts>0),"last_synced":last_synced}
 @app.post("/api/sync/run")
 def run_sync(user:User=Depends(current_user),db:Session=Depends(get_db)):
     cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");api_key=os.getenv("SYNC_API_KEY","")
-    if not cloud_url or not api_key: raise HTTPException(status_code=400,detail="Cloud synchronization is not configured yet")
+    if not cloud_url or not (os.getenv("DEVICE_CREDENTIAL") or api_key): raise HTTPException(status_code=400,detail="Cloud synchronization is not configured yet")
     if user.role=="admin":
         for staff in db.scalars(select(User).where(User.role.in_(("manager","sales")))).all():
             exists=db.scalar(select(SyncOutbox.id).where(SyncOutbox.event_type=="user.upserted",SyncOutbox.entity_id==staff.email).limit(1))
@@ -517,22 +520,22 @@ def run_sync(user:User=Depends(current_user),db:Session=Depends(get_db)):
         device_id=os.getenv("DEVICE_ID","LOCAL-DEVICE")
         branch=db.get(Branch,user.branch_id) if user.branch_id else None
         branch_name=branch.name if branch else os.getenv("DEVICE_BRANCH","").strip()
-        device_details={"device_id":device_id,"device_name":os.getenv("COMPUTERNAME",device_id),"branch":branch_name,"architecture":"x86" if struct.calcsize("P")==4 else "x64","app_version":APP_VERSION}
-        registration=urllib.request.Request(f"{cloud_url}/api/device/register",data=json.dumps(device_details).encode(),headers={"Content-Type":"application/json","X-Sync-Key":api_key,"User-Agent":f"BidzyInventory/{APP_VERSION}"},method="POST")
+        device_details={**device_identity(),"branch":branch_name}
+        registration=urllib.request.Request(f"{cloud_url}/api/device/register",data=json.dumps(device_details).encode(),headers={**device_headers(device_details,api_key),"Content-Type":"application/json"},method="POST")
         with urllib.request.urlopen(registration,timeout=20) as response: registration_result=json.loads(response.read().decode())
         os.environ["DEVICE_APPROVAL_STATUS"]=str(registration_result.get("status","unknown"))
-        if registration_result.get("status")!="approved": raise HTTPException(status_code=403,detail="This laptop is awaiting CEO approval" if registration_result.get("status")!="disabled" else "This laptop has been disabled by the CEO")
-        device_headers={"Content-Type":"application/json","X-Sync-Key":api_key,"X-Device-Name":device_details["device_name"],"X-Architecture":device_details["architecture"],"X-App-Version":APP_VERSION,"User-Agent":f"BidzyInventory/{APP_VERSION}"}
+        if registration_result.get("status")!="approved": raise HTTPException(status_code=403,detail=f"This laptop is awaiting CEO approval. Activation code: {device_details.get('activation_code','')}" if registration_result.get("status")!="disabled" else "This laptop has been disabled by the CEO")
+        sync_headers={**device_headers(device_details,api_key),"Content-Type":"application/json"}
         if rows:
             events=[{"id":row.id,"type":row.event_type,"entity_id":row.entity_id,"branch_id":row.branch_id,"device_id":device_id,"created_at":row.created_at.isoformat(),"payload":json.loads(row.payload)} for row in rows]
-            request_data=urllib.request.Request(f"{cloud_url}/api/sync/push",data=json.dumps({"events":events}).encode(),headers=device_headers,method="POST")
+            request_data=urllib.request.Request(f"{cloud_url}/api/sync/push",data=json.dumps({"events":events}).encode(),headers=sync_headers,method="POST")
             with urllib.request.urlopen(request_data,timeout=20) as response: result=json.loads(response.read().decode())
             accepted=set(result.get("accepted",[]))
         products=[];cloud_accounts=[]
         if branch_name:
-            product_request=urllib.request.Request(f"{cloud_url}/api/sync/products?branch={urllib.parse.quote(branch_name)}",headers={**device_headers,"X-Device-Id":device_id})
+            product_request=urllib.request.Request(f"{cloud_url}/api/sync/products?branch={urllib.parse.quote(branch_name)}",headers=sync_headers)
             with urllib.request.urlopen(product_request,timeout=20) as response: products=json.loads(response.read().decode()).get("products",[])
-            account_request=urllib.request.Request(f"{cloud_url}/api/sync/accounts",headers={**device_headers,"X-Device-Id":device_id})
+            account_request=urllib.request.Request(f"{cloud_url}/api/sync/accounts",headers=sync_headers)
             with urllib.request.urlopen(account_request,timeout=20) as response: cloud_accounts=json.loads(response.read().decode()).get("accounts",[])
     except HTTPException: raise
     except urllib.error.HTTPError as exc:

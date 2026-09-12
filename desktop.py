@@ -27,11 +27,24 @@ def app_data_dir():
     return base
 
 os.environ.setdefault("BIDZY_DATA_DIR",str(app_data_dir()))
+legacy_login_file=app_data_dir()/"Initial Login.txt"
+if legacy_login_file.exists():legacy_login_file.unlink(missing_ok=True)
 device_file=app_data_dir()/"device-id.txt"
 if not device_file.exists():
     import uuid
     device_file.write_text(f"BIDZY-{uuid.uuid4().hex.upper()}",encoding="utf-8")
 os.environ.setdefault("DEVICE_ID",device_file.read_text(encoding="utf-8").strip())
+device_credential_file=app_data_dir()/"device-credential.txt"
+if not device_credential_file.exists():
+    import secrets
+    device_credential_file.write_text(secrets.token_urlsafe(48),encoding="utf-8")
+os.environ.setdefault("DEVICE_CREDENTIAL",device_credential_file.read_text(encoding="utf-8").strip())
+activation_file=app_data_dir()/"activation-code.txt"
+if not activation_file.exists():
+    import secrets
+    activation_file.write_text(f"{secrets.randbelow(1000000):06d}",encoding="utf-8")
+os.environ.setdefault("DEVICE_ACTIVATION_CODE",activation_file.read_text(encoding="utf-8").strip())
+os.environ.setdefault("CLOUD_SYNC_URL","https://bidzy-sync.jameswsarz.workers.dev")
 os.environ.setdefault("JWT_SECRET",(app_data_dir()/"device-secret.txt").read_text().strip() if (app_data_dir()/"device-secret.txt").exists() else "")
 if not os.environ["JWT_SECRET"]:
     import secrets
@@ -39,8 +52,6 @@ if not os.environ["JWT_SECRET"]:
 if not (app_data_dir()/"novastock.db").exists() and not os.getenv("ADMIN_PASSWORD"):
     import secrets
     temporary_password=secrets.token_urlsafe(10);os.environ["ADMIN_PASSWORD"]=temporary_password
-    (app_data_dir()/"Initial Login.txt").write_text(f"Email: admin@bidzy.com.ng\nTemporary password: {temporary_password}\nChange this password immediately after signing in.\n")
-    ctypes.windll.user32.MessageBoxW(0,f"Initial administrator login\n\nEmail: admin@bidzy.com.ng\nTemporary password: {temporary_password}\n\nThis is also saved in the BidzyInventory application-data folder.","Bidzy Inventory — First setup",0x40)
 
 def free_port():
     with socket.socket() as sock:sock.bind(("127.0.0.1",0));return sock.getsockname()[1]
