@@ -33,7 +33,7 @@ DATA_DIR=Path(os.getenv("BIDZY_DATA_DIR",Path(__file__).resolve().parent.parent)
 default_database_url="sqlite:////tmp/bidzy-demo.db" if os.getenv("VERCEL") else f"sqlite:///{(DATA_DIR/'novastock.db').as_posix()}"
 DATABASE_URL=os.getenv("DATABASE_URL",default_database_url).replace("postgres://","postgresql+psycopg://",1)
 SECRET=os.getenv("JWT_SECRET","local-development-secret-change-me")
-APP_VERSION=os.getenv("BIDZY_APP_VERSION","2.3.0")
+APP_VERSION=os.getenv("BIDZY_APP_VERSION","2.4.0")
 UPLOAD_DIR=Path("/tmp/bidzy-uploads") if os.getenv("VERCEL") else DATA_DIR/"uploads"
 UPLOAD_DIR.mkdir(parents=True,exist_ok=True)
 engine=create_engine(DATABASE_URL,connect_args={"check_same_thread":False} if DATABASE_URL.startswith("sqlite") else {},pool_pre_ping=True)
@@ -235,6 +235,24 @@ def audit(db:Session,user_id:int,action:str,detail:str): db.add(AuditLog(user_id
 def queue_sync(db:Session,event_type:str,entity_id:str,branch_id:int|None,user_id:int,payload:dict):
     db.add(SyncOutbox(event_type=event_type,entity_id=entity_id,branch_id=branch_id,user_id=user_id,payload=json.dumps(payload,default=str,separators=(",",":"))))
 
+def queue_user_sync(db:Session,user:User,actor_id:int):
+    branch=db.get(Branch,user.branch_id) if user.branch_id else None
+    queue_sync(db,"user.upserted",user.email,user.branch_id,actor_id,{"login":user.email,"name":user.name,"password_hash":user.password_hash,"role":user.role,"branch":branch.name if branch else "Unassigned","active":bool(user.active and user.deleted_at is None),"must_change_password":user.must_change_password})
+
+def device_identity():
+    return {"device_id":os.getenv("DEVICE_ID","LOCAL-DEVICE"),"device_name":os.getenv("COMPUTERNAME","Bidzy laptop"),"architecture":"x86" if struct.calcsize("P")==4 else "x64","app_version":APP_VERSION}
+
+def fetch_cloud_account(login:str):
+    cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");api_key=os.getenv("SYNC_API_KEY","")
+    if not cloud_url or not api_key:return None
+    device=device_identity();headers={"X-Sync-Key":api_key,"X-Device-Id":device["device_id"],"X-Device-Name":device["device_name"],"X-Architecture":device["architecture"],"X-App-Version":APP_VERSION,"User-Agent":f"BidzyInventory/{APP_VERSION}"}
+    registration=urllib.request.Request(f"{cloud_url}/api/device/register",data=json.dumps({**device,"branch":""}).encode(),headers={**headers,"Content-Type":"application/json"},method="POST")
+    with urllib.request.urlopen(registration,timeout=12) as response:status_result=json.loads(response.read().decode())
+    os.environ["DEVICE_APPROVAL_STATUS"]=str(status_result.get("status","unknown"))
+    if status_result.get("status")!="approved":raise HTTPException(status_code=403,detail="This laptop is awaiting CEO approval" if status_result.get("status")!="disabled" else "This laptop has been disabled by the CEO")
+    request_data=urllib.request.Request(f"{cloud_url}/api/sync/account?login={urllib.parse.quote(login)}",headers=headers)
+    with urllib.request.urlopen(request_data,timeout=12) as response:return json.loads(response.read().decode()).get("account")
+
 def normalize_login(value:str):
     value=value.strip().lower()
     return value if '@' in value else value.replace(' ', '').replace('-', '').replace('(', '').replace(')', '')
@@ -264,8 +282,23 @@ class DeviceStatusIn(BaseModel): status:Literal["approved","disabled"]
 def health(): return {"status":"ok","service":"Bidzy"}
 @app.post("/api/auth/login")
 def login(data:LoginIn,db:Session=Depends(get_db)):
-    user=db.scalar(select(User).where(User.email==normalize_login(data.email)))
+    login_value=normalize_login(data.email)
+    user=db.scalar(select(User).where(User.email==login_value))
+    if not user or user.role!="admin":
+        try:
+            remote=fetch_cloud_account(login_value)
+            if remote:
+                branch_name=str(remote.get("branch","Unassigned"));branch=db.scalar(select(Branch).where(func.lower(Branch.name)==branch_name.lower()))
+                if not branch:branch=Branch(name=branch_name,address="");db.add(branch);db.flush()
+                if not user:user=User(name=str(remote.get("name","Staff member")),email=login_value,password_hash=str(remote["password_hash"]),role=str(remote.get("role","sales")),branch_id=branch.id);db.add(user)
+                user.name=str(remote.get("name",user.name));user.password_hash=str(remote["password_hash"]);user.role=str(remote.get("role",user.role));user.branch_id=branch.id;user.active=bool(remote.get("active"));user.must_change_password=bool(remote.get("must_change_password"));user.deleted_at=None if user.active else datetime.utcnow();db.commit();db.refresh(user)
+                if not pwd.verify(data.password,user.password_hash):raise HTTPException(status_code=401,detail="Invalid phone number, email or password")
+        except HTTPException:raise
+        except urllib.error.HTTPError as exc:
+            if exc.code==403:raise HTTPException(status_code=403,detail="This laptop is awaiting CEO approval") from exc
+        except (urllib.error.URLError,TimeoutError,ValueError):pass
     if not user or not pwd.verify(data.password,user.password_hash): raise HTTPException(status_code=401,detail="Invalid phone number, email or password")
+    if not user.active or user.deleted_at is not None:raise HTTPException(status_code=403,detail="This staff account has been deactivated")
     audit(db,user.id,"login","Signed in");db.commit()
     branch=db.get(Branch,user.branch_id) if user.branch_id else None
     return {"access_token":token(user),"user":{"id":user.id,"name":user.name,"role":user.role,"branch_id":user.branch_id,"branch_name":branch.name if branch else "All branches","photo_url":user.photo_url,"must_change_password":user.must_change_password}}
@@ -288,7 +321,7 @@ async def upload_profile_photo(photo:UploadFile=File(...),user:User=Depends(curr
 @app.post("/api/auth/change-password")
 def change_password(data:PasswordIn,user:User=Depends(current_user),db:Session=Depends(get_db)):
     if not pwd.verify(data.current_password,user.password_hash): raise HTTPException(status_code=400,detail="Current password is incorrect")
-    user.password_hash=pwd.hash(data.new_password);user.must_change_password=False;audit(db,user.id,"password_change","Password changed");db.commit()
+    user.password_hash=pwd.hash(data.new_password);user.must_change_password=False;queue_user_sync(db,user,user.id);audit(db,user.id,"password_change","Password changed");db.commit()
     return {"ok":True}
 @app.post("/api/users",status_code=201)
 def create_user(data:UserIn,owner:User=Depends(admin),db:Session=Depends(get_db)):
@@ -297,7 +330,7 @@ def create_user(data:UserIn,owner:User=Depends(admin),db:Session=Depends(get_db)
     branch=db.get(Branch,data.branch_id)
     if not branch or not branch.active: raise HTTPException(status_code=400,detail="Select an active branch")
     user=User(name=data.name,email=phone,password_hash=pwd.hash(data.temporary_password),role=data.role,branch_id=data.branch_id,must_change_password=True)
-    db.add(user);audit(db,owner.id,"staff_created",f"Created {data.role} account for {phone}");db.commit();db.refresh(user)
+    db.add(user);db.flush();queue_user_sync(db,user,owner.id);audit(db,owner.id,"staff_created",f"Created {data.role} account for {phone}");db.commit();db.refresh(user)
     return {"id":user.id,"name":user.name,"email":user.email,"role":user.role,"branch_id":user.branch_id,"branch_name":branch.name,"must_change_password":True}
 @app.get("/api/users")
 def list_users(_:User=Depends(admin),db:Session=Depends(get_db)):
@@ -334,7 +367,7 @@ def delete_branch(branch_id:int,owner:User=Depends(admin),db:Session=Depends(get
 def set_user_status(user_id:int,active:bool,owner:User=Depends(admin),db:Session=Depends(get_db)):
     user=db.get(User,user_id)
     if not user or user.id==owner.id: raise HTTPException(status_code=400,detail="This account cannot be changed")
-    user.active=active;audit(db,owner.id,"staff_status_changed",f"{user.email}: active={active}");db.commit()
+    user.active=active;queue_user_sync(db,user,owner.id);audit(db,owner.id,"staff_status_changed",f"{user.email}: active={active}");db.commit()
     return {"ok":True,"active":user.active}
 @app.delete("/api/users/{user_id}")
 def delete_user(user_id:int,owner:User=Depends(admin),db:Session=Depends(get_db)):
@@ -343,6 +376,7 @@ def delete_user(user_id:int,owner:User=Depends(admin),db:Session=Depends(get_db)
     if user.id==owner.id: raise HTTPException(status_code=400,detail="You cannot delete your own signed-in account")
     user.active=False
     user.deleted_at=datetime.utcnow()
+    queue_user_sync(db,user,owner.id)
     audit(db,owner.id,"staff_archived",f"Archived {user.name} ({user.email}); historical sales retained")
     db.commit()
     return {"ok":True,"message":"Staff account deleted; historical sales and receipt attribution retained"}
@@ -470,6 +504,11 @@ def sync_status(user:User=Depends(current_user),db:Session=Depends(get_db)):
 def run_sync(user:User=Depends(current_user),db:Session=Depends(get_db)):
     cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");api_key=os.getenv("SYNC_API_KEY","")
     if not cloud_url or not api_key: raise HTTPException(status_code=400,detail="Cloud synchronization is not configured yet")
+    if user.role=="admin":
+        for staff in db.scalars(select(User).where(User.role.in_(("manager","sales")))).all():
+            exists=db.scalar(select(SyncOutbox.id).where(SyncOutbox.event_type=="user.upserted",SyncOutbox.entity_id==staff.email).limit(1))
+            if not exists:queue_user_sync(db,staff,user.id)
+        db.flush()
     stmt=select(SyncOutbox).where(SyncOutbox.status!="synced")
     if user.role!="admin": stmt=stmt.where(SyncOutbox.branch_id==user.branch_id)
     rows=db.scalars(stmt.order_by(SyncOutbox.created_at).limit(100)).all()
@@ -489,10 +528,12 @@ def run_sync(user:User=Depends(current_user),db:Session=Depends(get_db)):
             request_data=urllib.request.Request(f"{cloud_url}/api/sync/push",data=json.dumps({"events":events}).encode(),headers=device_headers,method="POST")
             with urllib.request.urlopen(request_data,timeout=20) as response: result=json.loads(response.read().decode())
             accepted=set(result.get("accepted",[]))
-        products=[]
+        products=[];cloud_accounts=[]
         if branch_name:
             product_request=urllib.request.Request(f"{cloud_url}/api/sync/products?branch={urllib.parse.quote(branch_name)}",headers={**device_headers,"X-Device-Id":device_id})
             with urllib.request.urlopen(product_request,timeout=20) as response: products=json.loads(response.read().decode()).get("products",[])
+            account_request=urllib.request.Request(f"{cloud_url}/api/sync/accounts",headers={**device_headers,"X-Device-Id":device_id})
+            with urllib.request.urlopen(account_request,timeout=20) as response: cloud_accounts=json.loads(response.read().decode()).get("accounts",[])
     except HTTPException: raise
     except urllib.error.HTTPError as exc:
         try: detail=json.loads(exc.read().decode()).get("detail","Cloud synchronization was rejected")
@@ -516,8 +557,12 @@ def run_sync(user:User=Depends(current_user),db:Session=Depends(get_db)):
                 db.add(product);pulled+=1
             elif product.branch_id==branch.id:
                 product.name=str(remote.get("name",product.name));product.category=str(remote.get("category",product.category));product.reorder_level=max(0,int(remote.get("reorder_level",product.reorder_level)));product.cost_price=Decimal(str(remote.get("cost_price",product.cost_price)));product.selling_price=Decimal(str(remote.get("selling_price",product.selling_price)))
+        for remote in cloud_accounts:
+            login_value=str(remote.get("login",""));staff=db.scalar(select(User).where(User.email==login_value))
+            if not staff:staff=User(name=str(remote.get("name","Staff member")),email=login_value,password_hash=str(remote.get("password_hash","")),role=str(remote.get("role","sales")),branch_id=branch.id);db.add(staff)
+            staff.name=str(remote.get("name",staff.name));staff.password_hash=str(remote.get("password_hash",staff.password_hash));staff.role=str(remote.get("role",staff.role));staff.branch_id=branch.id;staff.active=bool(remote.get("active"));staff.must_change_password=bool(remote.get("must_change_password"));staff.deleted_at=None if staff.active else datetime.utcnow()
     db.commit();remaining=db.scalar(select(func.count(SyncOutbox.id)).where(SyncOutbox.status!="synced")) or 0
-    return {"ok":True,"synced":len(accepted),"products_received":pulled,"pending":remaining}
+    return {"ok":True,"synced":len(accepted),"products_received":pulled,"accounts_received":len(cloud_accounts),"pending":remaining}
 
 def cloud_ceo_request(path:str):
     cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");ceo_key=os.getenv("CEO_API_KEY","")

@@ -7,7 +7,7 @@ const denied=(c:any)=>c.json({detail:'Invalid synchronization credentials'},401)
 const validKey=(actual:string|undefined,expected:string|undefined)=>Boolean(actual&&expected&&actual===expected)
 
 async function registerDevice(c:any,deviceId:string,branch:string,deviceName:string,architecture:string,appVersion:string){
-  await c.env.DB.prepare("INSERT INTO device_registry(device_id,device_name,branch_name,architecture,app_version,status) VALUES(?1,?2,?3,?4,?5,'pending') ON CONFLICT(device_id) DO UPDATE SET device_name=excluded.device_name,architecture=excluded.architecture,app_version=excluded.app_version,last_seen=CURRENT_TIMESTAMP").bind(deviceId,deviceName,branch||'Unassigned',architecture,appVersion).run()
+  await c.env.DB.prepare("INSERT INTO device_registry(device_id,device_name,branch_name,architecture,app_version,status) VALUES(?1,?2,?3,?4,?5,'pending') ON CONFLICT(device_id) DO UPDATE SET device_name=excluded.device_name,branch_name=CASE WHEN excluded.branch_name!='Unassigned' THEN excluded.branch_name ELSE device_registry.branch_name END,architecture=excluded.architecture,app_version=excluded.app_version,last_seen=CURRENT_TIMESTAMP").bind(deviceId,deviceName,branch||'Unassigned',architecture,appVersion).run()
   return await c.env.DB.prepare('SELECT * FROM device_registry WHERE device_id=?1').bind(deviceId).first()
 }
 const deviceDenied=(c:any,status:string)=>c.json({detail:status==='disabled'?'This laptop has been disabled by the CEO':'This laptop is awaiting CEO approval',device_status:status},403)
@@ -46,9 +46,32 @@ app.post('/api/sync/push',async c=>{
     if(event.type==='sale.completed'&&Array.isArray(payload.items))for(const item of payload.items as Record<string,unknown>[])statements.push(c.env.DB.prepare('INSERT OR IGNORE INTO cloud_stock_movements(movement_id,event_id,branch_name,sku,quantity_change,reason,occurred_at,device_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)').bind(`${event.id}:${String(item.sku||'')}`,event.id,String(payload.branch||'Unassigned'),String(item.sku||''),-Math.abs(Number(item.quantity||0)),'sale',String(payload.created_at||event.created_at),event.device_id))
     if(event.type==='product.created')statements.push(c.env.DB.prepare('INSERT INTO cloud_products(event_id,local_product_id,sku,name,category,branch_name,stock,reorder_level,cost_price,selling_price,created_by,device_id,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) ON CONFLICT(branch_name,sku) DO UPDATE SET name=excluded.name,category=excluded.category,stock=excluded.stock,reorder_level=excluded.reorder_level,cost_price=excluded.cost_price,selling_price=excluded.selling_price,created_by=excluded.created_by,device_id=excluded.device_id,updated_at=excluded.updated_at,event_id=excluded.event_id').bind(event.id,String(payload.product_id||event.entity_id),String(payload.sku||''),String(payload.name||''),String(payload.category||''),String(payload.branch||'Unassigned'),Number(payload.stock||0),Number(payload.reorder_level||0),Number(payload.cost_price||0),Number(payload.selling_price||0),String(payload.created_by||'Unknown'),event.device_id,event.created_at))
     if(event.type==='stock.adjusted')statements.push(c.env.DB.prepare('INSERT OR IGNORE INTO cloud_stock_movements(movement_id,event_id,branch_name,sku,quantity_change,reason,occurred_at,device_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)').bind(event.id,event.id,String(payload.branch||'Unassigned'),String(payload.sku||''),Number(payload.quantity_change||0),String(payload.reason||'adjustment'),String(payload.created_at||event.created_at),event.device_id))
+    if(event.type==='user.upserted')statements.push(c.env.DB.prepare("INSERT INTO cloud_users(login,name,password_hash,role,branch_name,active,must_change_password,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(login) DO UPDATE SET name=excluded.name,password_hash=excluded.password_hash,role=excluded.role,branch_name=excluded.branch_name,active=excluded.active,must_change_password=excluded.must_change_password,updated_at=excluded.updated_at").bind(String(payload.login||''),String(payload.name||''),String(payload.password_hash||''),String(payload.role||'sales'),String(payload.branch||'Unassigned'),payload.active?1:0,payload.must_change_password?1:0,event.created_at))
     try{await c.env.DB.batch(statements);accepted.push(event.id)}catch(error){console.error('Sync event failed',event.id,error)}
   }
   return c.json({accepted})
+})
+
+app.get('/api/sync/account',async c=>{
+  if(!validKey(c.req.header('X-Sync-Key'),c.env.SYNC_API_KEY))return denied(c)
+  const deviceId=c.req.header('X-Device-Id')||'',login=String(c.req.query('login')||'').trim().toLowerCase()
+  if(!deviceId||!login)return c.json({detail:'Device ID and login are required'},400)
+  const device=await registerDevice(c,deviceId,'',c.req.header('X-Device-Name')||'',c.req.header('X-Architecture')||'',c.req.header('X-App-Version')||'')
+  if(device.status!=='approved')return deviceDenied(c,device.status)
+  const account=await c.env.DB.prepare('SELECT login,name,password_hash,role,branch_name AS branch,active,must_change_password,updated_at FROM cloud_users WHERE login=?1').bind(login).first()
+  if(!account)return c.json({detail:'Staff account has not synchronized yet'},404)
+  return c.json({account})
+})
+
+app.get('/api/sync/accounts',async c=>{
+  if(!validKey(c.req.header('X-Sync-Key'),c.env.SYNC_API_KEY))return denied(c)
+  const deviceId=c.req.header('X-Device-Id')||''
+  if(!deviceId)return c.json({detail:'Device ID is required'},400)
+  const device=await registerDevice(c,deviceId,'',c.req.header('X-Device-Name')||'',c.req.header('X-Architecture')||'',c.req.header('X-App-Version')||'')
+  if(device.status!=='approved')return deviceDenied(c,device.status)
+  if(!device.branch_name||device.branch_name==='Unassigned')return c.json({accounts:[]})
+  const result=await c.env.DB.prepare('SELECT login,name,password_hash,role,branch_name AS branch,active,must_change_password,updated_at FROM cloud_users WHERE branch_name=?1 ORDER BY name').bind(device.branch_name).all()
+  return c.json({accounts:result.results})
 })
 
 app.get('/api/sync/products',async c=>{

@@ -69,6 +69,17 @@ CREATE TABLE IF NOT EXISTS device_registry (
   approved_by TEXT
 );
 
+CREATE TABLE IF NOT EXISTS cloud_users (
+  login TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  role TEXT NOT NULL CHECK(role IN ('manager','sales')),
+  branch_name TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1,
+  must_change_password INTEGER NOT NULL DEFAULT 1,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 INSERT OR IGNORE INTO device_registry(device_id,status,first_seen,last_seen)
 SELECT device_id,'approved',MIN(received_at),MAX(received_at) FROM sync_events GROUP BY device_id;
 
@@ -78,3 +89,4 @@ CREATE INDEX IF NOT EXISTS idx_cloud_sales_branch_sold ON cloud_sales(branch_nam
 CREATE INDEX IF NOT EXISTS idx_cloud_products_branch ON cloud_products(branch_name,name);
 CREATE INDEX IF NOT EXISTS idx_cloud_stock_branch_sku ON cloud_stock_movements(branch_name,sku);
 CREATE INDEX IF NOT EXISTS idx_device_registry_status ON device_registry(status,last_seen);
+CREATE INDEX IF NOT EXISTS idx_cloud_users_branch_active ON cloud_users(branch_name,active);

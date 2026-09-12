@@ -27,6 +27,11 @@ def app_data_dir():
     return base
 
 os.environ.setdefault("BIDZY_DATA_DIR",str(app_data_dir()))
+device_file=app_data_dir()/"device-id.txt"
+if not device_file.exists():
+    import uuid
+    device_file.write_text(f"BIDZY-{uuid.uuid4().hex.upper()}",encoding="utf-8")
+os.environ.setdefault("DEVICE_ID",device_file.read_text(encoding="utf-8").strip())
 os.environ.setdefault("JWT_SECRET",(app_data_dir()/"device-secret.txt").read_text().strip() if (app_data_dir()/"device-secret.txt").exists() else "")
 if not os.environ["JWT_SECRET"]:
     import secrets
