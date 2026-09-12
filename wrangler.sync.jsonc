@@ -3,6 +3,13 @@
   "name": "bidzy-sync",
   "main": "sync-worker/index.ts",
   "compatibility_date": "2026-08-01",
+  "vars": {
+    "APP_VERSION": "2.5.1",
+    "UPDATE_X64_URL": "https://github.com/windbox1/bidzy-inventory-downloads/releases/download/v2.5.1/BidzyInventory-Setup-x64.exe",
+    "UPDATE_X64_SHA256": "62b5ed5c5336d072706b1aa2c8ed91a9c3a0a821d66a49cb8d74b5558d24927e",
+    "UPDATE_X86_URL": "https://github.com/windbox1/bidzy-inventory-downloads/releases/download/v2.5.1/BidzyInventory-Setup-x86.exe",
+    "UPDATE_X86_SHA256": "b570d508424f7326269552838fc78520eb4afebaf25aa834e6e78a573559ce20"
+  },
   "d1_databases": [
     {
       "binding": "DB",
