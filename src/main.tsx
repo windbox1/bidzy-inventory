@@ -329,7 +329,9 @@ function App() {
 
 function UpdateStatus({ token }: { token: string }) {
   const [update, setUpdate] = useState<any>(null),
-    [busy, setBusy] = useState(false);
+    [busy, setBusy] = useState(false),
+    [dismissed, setDismissed] = useState(false),
+    [message, setMessage] = useState("");
   useEffect(() => {
     const check = () =>
       request("/api/update/status", token)
@@ -346,19 +348,31 @@ function UpdateStatus({ token }: { token: string }) {
       const result = await request("/api/update/install", token, {
         method: "POST",
       });
-      alert(result.message);
+      setMessage(result.message);
     } catch (e) {
-      alert((e as Error).message);
+      setMessage((e as Error).message);
     } finally {
       setBusy(false);
     }
   }
-  return (
-    <button className="update-pill" onClick={install} disabled={busy}>
+  return <>
+    <button className="update-pill" onClick={() => setDismissed(false)} disabled={busy}>
       <Download />
       {busy ? "Preparing update…" : `Update ${update.latest_version}`}
     </button>
-  );
+    {!dismissed && <div className="modal-back">
+      <section className="modal compact">
+        <small>SOFTWARE UPDATE</small>
+        <h2>Bidzy Inventory {update.latest_version} is ready</h2>
+        <p>This update improves live branch inventory visibility and synchronization speed. Close other Bidzy windows before installing.</p>
+        {message && <div className="form-success">{message}</div>}
+        <div className="modal-actions">
+          <button type="button" onClick={() => setDismissed(true)}>Later</button>
+          <button type="button" onClick={install} disabled={busy}>{busy ? "Preparing update..." : "Update now"}</button>
+        </div>
+      </section>
+    </div>}
+  </>;
 }
 
 function SyncStatus({ token, user }: { token: string; user: User }) {
@@ -385,7 +399,7 @@ function SyncStatus({ token, user }: { token: string; user: User }) {
   useEffect(() => {
     load();
     window.setTimeout(runAuto, 1500);
-    const timer = window.setInterval(runAuto, 60000),
+    const timer = window.setInterval(runAuto, 20000),
       connected = () => {
         setOnline(true);
         runAuto();
@@ -790,7 +804,39 @@ function Inventory({
   const { products, loading, error, load } = useProducts(token),
     [query, setQuery] = useState(""),
     [show, setShow] = useState(false),
-    [actionError, setActionError] = useState("");
+    [actionError, setActionError] = useState(""),
+    [cloudProducts, setCloudProducts] = useState<any[]>([]),
+    [cloudError, setCloudError] = useState(""),
+    [cloudLoading, setCloudLoading] = useState(false);
+  useEffect(() => {
+    if (user.role !== "admin") return;
+    let active = true;
+    const refresh = async () => {
+      try {
+        const data = await request("/api/cloud/inventory", token);
+        if (!active) return;
+        setCloudProducts(data.products || []);
+        setCloudError("");
+      } catch (e) {
+        if (active) setCloudError((e as Error).message);
+      } finally {
+        if (active) setCloudLoading(false);
+      }
+    };
+    setCloudLoading(true);
+    refresh();
+    const timer = window.setInterval(refresh, 15000);
+    const onFocus = () => {
+      refresh();
+      load();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [token, user.role]);
   useEffect(() => {
     setQuery(initialQuery);
   }, [initialQuery]);
@@ -916,6 +962,39 @@ function Inventory({
           </table>
         )}
       </section>
+      {user.role === "admin" && (
+        <section className="panel inventory" style={{ marginTop: 20 }}>
+          <div className="title">
+            <div>
+              <h3>All branches - synchronized inventory</h3>
+              <p>Read-only cloud stock from approved branch laptops. Refreshes every 15 seconds while this page is open.</p>
+            </div>
+            <button className="link" onClick={() => {
+              setCloudLoading(true);
+              request("/api/cloud/inventory", token)
+                .then((data) => { setCloudProducts(data.products || []); setCloudError(""); })
+                .catch((e) => setCloudError((e as Error).message))
+                .finally(() => setCloudLoading(false));
+            }}>Refresh now</button>
+          </div>
+          {cloudError && <div className="form-error">{cloudError}</div>}
+          {cloudLoading && <p>Checking branch inventory...</p>}
+          <table>
+            <thead><tr><th>Product</th><th>Branch</th><th>Category</th><th>SKU</th><th>Stock units</th><th>Unit value</th><th>Total value</th><th>Last update</th></tr></thead>
+            <tbody>
+              {cloudProducts
+                .filter((p) => (String(p.name) + String(p.sku) + String(p.category) + String(p.branch)).toLowerCase().includes(query.toLowerCase()))
+                .map((p) => <tr key={`${p.branch}:${p.sku}`}>
+                  <td><b>{p.name}</b></td><td>{p.branch}</td><td>{p.category}</td><td><code>{p.sku}</code></td>
+                  <td>{p.stock} units</td><td>{money(Number(p.selling_price))}</td>
+                  <td>{money(Number(p.stock) * Number(p.selling_price))}</td>
+                  <td>{p.last_update ? new Date(p.last_update).toLocaleString() : "-"}</td>
+                </tr>)}
+            </tbody>
+          </table>
+          {!cloudLoading && !cloudProducts.length && !cloudError && <p className="empty-note">No branch products have synchronized yet.</p>}
+        </section>
+      )}
       {show && (
         <ProductModal
           token={token}
@@ -3038,7 +3117,7 @@ function Devices({ token }: { token: string }) {
   }
   useEffect(() => {
     load();
-    const timer = window.setInterval(load, 30000);
+    const timer = window.setInterval(load, 15000);
     return () => window.clearInterval(timer);
   }, [token]);
   async function change(deviceId: string, status: "approved" | "disabled") {

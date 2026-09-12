@@ -591,6 +591,8 @@ def cloud_overview(start_date:str,end_date:str,_:User=Depends(admin)):
     return {"summary":cloud_ceo_request(f"/api/ceo/summary?{query}"),"sales":cloud_ceo_request(f"/api/ceo/sales?{query}").get("sales",[]),"inventory":cloud_ceo_request("/api/ceo/inventory").get("products",[]),"devices":cloud_ceo_request("/api/ceo/devices").get("devices",[])}
 @app.get("/api/cloud/devices")
 def cloud_devices(_:User=Depends(admin)): return cloud_ceo_request("/api/ceo/devices")
+@app.get("/api/cloud/inventory")
+def cloud_inventory(_:User=Depends(admin)): return cloud_ceo_request("/api/ceo/inventory")
 @app.patch("/api/cloud/devices/{device_id}")
 def cloud_device_status(device_id:str,data:DeviceStatusIn,owner:User=Depends(admin),db:Session=Depends(get_db)):
     result=cloud_ceo_write(f"/api/ceo/devices/{urllib.parse.quote(device_id,safe='')}",data.model_dump());audit(db,owner.id,"device_status_changed",f"{device_id}: {data.status}");db.commit();return result
