@@ -20,7 +20,7 @@ const deviceDenied=(c:any,status:string)=>c.json({detail:status==='disabled'?'Th
 
 app.get('/api/health',c=>c.json({status:'ok',service:'Bidzy synchronization service'}))
 app.get('/api/app/version',async c=>{
-  const version=c.env.APP_VERSION||'2.5.0',base=`https://github.com/windbox1/bidzy-inventory-downloads/releases/download/v${version}`
+  const version=c.env.APP_VERSION||'2.5.1',base=`https://github.com/windbox1/bidzy-inventory-downloads/releases/download/v${version}`
   const x64Url=c.env.UPDATE_X64_URL||`${base}/BidzyInventory-Setup-x64.exe`,x86Url=c.env.UPDATE_X86_URL||`${base}/BidzyInventory-Setup-x86.exe`
   const readHash=async(url:string,configured?:string)=>configured||await fetch(`${url}.sha256`).then(r=>r.ok?r.text():'').then(v=>v.trim().split(/\s+/)[0]).catch(()=>'')
   const [x64Hash,x86Hash]=await Promise.all([readHash(x64Url,c.env.UPDATE_X64_SHA256),readHash(x86Url,c.env.UPDATE_X86_SHA256)])
