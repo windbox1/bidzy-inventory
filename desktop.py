@@ -5,6 +5,7 @@ import threading
 import time
 import traceback
 import urllib.request
+import re
 import ctypes
 import hashlib
 import json
@@ -92,8 +93,14 @@ def main():
     ready=False
     for _ in range(120):
         try:
-            with urllib.request.urlopen(url,timeout=1) as response:
-                ready=response.status==200 and b'id="root"' in response.read(4096)
+            with urllib.request.urlopen(url,timeout=2) as response:
+                page=response.read().decode("utf-8",errors="ignore")
+                ready=response.status==200 and 'id="root"' in page
+            if ready:
+                for asset in re.findall(r'(?:src|href)="([^"]+)"',page):
+                    if asset.startswith('/assets/') or asset.startswith('/bidzy-'):
+                        with urllib.request.urlopen(f"{url}{asset}",timeout=4) as asset_response:
+                            asset_response.read(1024)
             if ready:break
         except Exception:time.sleep(.1)
     if not ready:raise RuntimeError("The local application service did not start correctly.")
