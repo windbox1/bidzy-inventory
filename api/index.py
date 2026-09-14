@@ -33,7 +33,7 @@ DATA_DIR=Path(os.getenv("BIDZY_DATA_DIR",Path(__file__).resolve().parent.parent)
 default_database_url="sqlite:////tmp/bidzy-demo.db" if os.getenv("VERCEL") else f"sqlite:///{(DATA_DIR/'novastock.db').as_posix()}"
 DATABASE_URL=os.getenv("DATABASE_URL",default_database_url).replace("postgres://","postgresql+psycopg://",1)
 SECRET=os.getenv("JWT_SECRET","local-development-secret-change-me")
-APP_VERSION=os.getenv("BIDZY_APP_VERSION","2.5.1")
+APP_VERSION=os.getenv("BIDZY_APP_VERSION","2.5.2")
 UPLOAD_DIR=Path("/tmp/bidzy-uploads") if os.getenv("VERCEL") else DATA_DIR/"uploads"
 UPLOAD_DIR.mkdir(parents=True,exist_ok=True)
 engine=create_engine(DATABASE_URL,connect_args={"check_same_thread":False} if DATABASE_URL.startswith("sqlite") else {},pool_pre_ping=True)
@@ -646,6 +646,22 @@ def audit_log(_:User=Depends(admin),db:Session=Depends(get_db)): return db.scala
 def sqlite_database_path()->Path:
     if not DATABASE_URL.startswith("sqlite:///"): raise HTTPException(status_code=400,detail="Desktop backup is available only for the local SQLite database")
     return Path(DATABASE_URL.removeprefix("sqlite:///"))
+
+@app.get("/api/admin/backup/location")
+def backup_location(_:User=Depends(admin)):
+    sqlite_database_path()
+    folder=DATA_DIR/"automatic-backups"
+    files=sorted(folder.glob("Bidzy-Auto-*.bidzybackup"),key=lambda p:p.stat().st_mtime,reverse=True) if folder.exists() else []
+    return {"folder":str(folder),"count":len(files),"latest":files[0].name if files else None}
+
+@app.post("/api/admin/backup/open-folder")
+def open_backup_folder(_:User=Depends(admin)):
+    sqlite_database_path()
+    if sys.platform!="win32": raise HTTPException(status_code=400,detail="Open backup folder is available in the Windows desktop app")
+    folder=DATA_DIR/"automatic-backups"
+    folder.mkdir(parents=True,exist_ok=True)
+    subprocess.Popen(["explorer.exe",str(folder)])
+    return {"ok":True,"folder":str(folder)}
 
 @app.get("/api/admin/backup")
 def download_backup(tasks:BackgroundTasks,_:User=Depends(admin)):

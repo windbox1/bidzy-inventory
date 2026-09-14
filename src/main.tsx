@@ -2748,7 +2748,20 @@ function BackupRecovery({ token }: { token: string }) {
   const [file, setFile] = useState<File | null>(null),
     [busy, setBusy] = useState(false),
     [message, setMessage] = useState(""),
-    [error, setError] = useState("");
+    [error, setError] = useState(""),
+    [location, setLocation] = useState<{folder: string; count: number; latest: string | null} | null>(null);
+  useEffect(() => {
+    request("/api/admin/backup/location", token).then(setLocation).catch(() => {});
+  }, [token]);
+  async function openFolder() {
+    setError("");
+    try {
+      await request("/api/admin/backup/open-folder", token, { method: "POST" });
+      setLocation(await request("/api/admin/backup/location", token));
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
   async function download() {
     setBusy(true);
     setError("");
@@ -2817,6 +2830,13 @@ function BackupRecovery({ token }: { token: string }) {
       {message && <div className="form-success">{message}</div>}
       {error && <div className="form-error">{error}</div>}
       <div className="backup-grid">
+        <section className="panel backup-card">
+          <i><HardDrive /></i>
+          <h3>Find automatic backups</h3>
+          <p>Open the actual folder on this laptop in Windows File Explorer. No need to find hidden AppData folders.</p>
+          <button className="primary" onClick={openFolder}>Open backup folder</button>
+          {location && <p>{location.count} automatic backup{location.count === 1 ? "" : "s"} on this laptop. {location.latest ? "Latest: " + location.latest : "None created yet."}</p>}
+        </section>
         <section className="panel backup-card">
           <i>
             <Download />

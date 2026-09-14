@@ -58,8 +58,6 @@ def free_port():
 
 def automatic_backup_loop():
     backup_dir=app_data_dir()/"automatic-backups";backup_dir.mkdir(parents=True,exist_ok=True)
-    try:ctypes.windll.kernel32.SetFileAttributesW(str(backup_dir),0x02)
-    except Exception:pass
     while True:
         try:
             existing=sorted(backup_dir.glob("Bidzy-Auto-*.bidzybackup"),key=lambda p:p.stat().st_mtime,reverse=True)
