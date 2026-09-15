@@ -82,6 +82,14 @@ CREATE TABLE IF NOT EXISTS cloud_users (
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS cloud_owner (
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  login TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 INSERT OR IGNORE INTO device_registry(device_id,status,first_seen,last_seen)
 SELECT device_id,'approved',MIN(received_at),MAX(received_at) FROM sync_events GROUP BY device_id;
 

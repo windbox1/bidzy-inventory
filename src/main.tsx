@@ -2904,6 +2904,16 @@ function MyProfile({
       setError((e as Error).message);
     }
   }
+  async function changePassword(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const form=e.currentTarget,data=new FormData(form),current=String(data.get("current_password")||""),next=String(data.get("new_password")||""),confirm=String(data.get("confirm_password")||"");
+    if(next.length<8)return setError("New password must contain at least 8 characters.");
+    if(next!==confirm)return setError("New passwords do not match.");
+    try {
+      await request("/api/auth/change-password",token,{method:"POST",body:JSON.stringify({current_password:current,new_password:next})});
+      form.reset();setError("");setMessage("CEO password changed and saved securely to the company cloud.");
+    } catch(e) {setError((e as Error).message);}
+  }
   return (
     <div className="content profile-page">
       <section className="panel profile-card">
@@ -2946,6 +2956,14 @@ function MyProfile({
         />
         <button className="primary">Upload picture</button>
       </form>
+      {user.role==="admin" && <form className="panel profile-upload" onSubmit={changePassword}>
+        <h3>Change CEO password</h3>
+        <p>The password is saved as a secure hash in Cloudflare so an approved new owner laptop can sign in during ownership transfer.</p>
+        <label>Current password<input name="current_password" type="password" autoComplete="current-password" required /></label>
+        <label>New password<input name="new_password" type="password" minLength={8} autoComplete="new-password" required /></label>
+        <label>Confirm new password<input name="confirm_password" type="password" minLength={8} autoComplete="new-password" required /></label>
+        <button className="primary">Change and synchronize password</button>
+      </form>}
     </div>
   );
 }

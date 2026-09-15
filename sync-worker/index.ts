@@ -1,4 +1,5 @@
 import {Hono} from 'hono'
+import {compare} from 'bcryptjs'
 
 type Env={DB:D1Database;SYNC_API_KEY:string;CEO_API_KEY:string;APP_VERSION?:string;UPDATE_X64_URL?:string;UPDATE_X64_SHA256?:string;UPDATE_X86_URL?:string;UPDATE_X86_SHA256?:string}
 type SyncEvent={id:string;type:string;entity_id:string;branch_id:number|null;device_id:string;created_at:string;payload:Record<string,unknown>}
@@ -33,6 +34,31 @@ app.post('/api/device/register',async c=>{
   const device=await registerDevice(c,deviceId,String(body.branch||''),String(body.device_name||''),String(body.architecture||''),String(body.app_version||''))
   if(!device)return denied(c)
   return c.json({device_id:device.device_id,status:device.status,branch:device.branch_name,last_seen:device.last_seen})
+})
+
+app.post('/api/sync/owner/authenticate',async c=>{
+  const body=await c.req.json<any>(),deviceId=c.req.header('X-Device-Id')||''
+  if(!deviceId)return c.json({detail:'Device ID is required'},400)
+  const device=await registerDevice(c,deviceId,'',c.req.header('X-Device-Name')||'',c.req.header('X-Architecture')||'',c.req.header('X-App-Version')||'')
+  if(!device)return denied(c)
+  if(device.status!=='approved')return deviceDenied(c,device.status)
+  const login=String(body.login||'').trim().toLowerCase(),owner:any=await c.env.DB.prepare('SELECT login,name,password_hash FROM cloud_owner WHERE id=1 AND lower(login)=?1').bind(login).first()
+  if(!owner||!await compare(String(body.password||''),String(owner.password_hash||'')))return c.json({detail:'Invalid phone number, email or password'},401)
+  return c.json({account:{login:owner.login,name:owner.name,role:'admin'}})
+})
+
+app.post('/api/sync/owner/change-password',async c=>{
+  const body=await c.req.json<any>(),deviceId=c.req.header('X-Device-Id')||''
+  if(!deviceId)return c.json({detail:'Device ID is required'},400)
+  const device=await registerDevice(c,deviceId,'',c.req.header('X-Device-Name')||'',c.req.header('X-Architecture')||'',c.req.header('X-App-Version')||'')
+  if(!device)return denied(c)
+  if(device.status!=='approved')return deviceDenied(c,device.status)
+  const login=String(body.login||'').trim().toLowerCase(),owner:any=await c.env.DB.prepare('SELECT login,password_hash FROM cloud_owner WHERE id=1 AND lower(login)=?1').bind(login).first()
+  if(!owner||!await compare(String(body.current_password||''),String(owner.password_hash||'')))return c.json({detail:'Current CEO password is incorrect'},401)
+  const passwordHash=String(body.password_hash||''),name=String(body.name||'').trim()
+  if(!/^\$2[aby]\$/.test(passwordHash)||!name)return c.json({detail:'New owner account details are invalid'},400)
+  await c.env.DB.prepare('UPDATE cloud_owner SET name=?1,password_hash=?2,updated_at=CURRENT_TIMESTAMP WHERE id=1').bind(name,passwordHash).run()
+  return c.json({ok:true})
 })
 
 app.post('/api/sync/push',async c=>{
@@ -137,6 +163,14 @@ app.patch('/api/ceo/devices/:deviceId',async c=>{
   const result=await c.env.DB.prepare("UPDATE device_registry SET status=?1,branch_name=CASE WHEN ?1='approved' THEN ?2 ELSE branch_name END,approved_at=CASE WHEN ?1='approved' THEN CURRENT_TIMESTAMP ELSE approved_at END,approved_by='CEO' WHERE device_id=?3").bind(next,assignedBranch,c.req.param('deviceId')).run()
   if(!result.meta.changes)return c.json({detail:'Device not found'},404)
   return c.json({ok:true,status:next})
+})
+
+app.patch('/api/ceo/owner',async c=>{
+  if(!validKey(c.req.header('X-CEO-Key'),c.env.CEO_API_KEY))return c.json({detail:'CEO access required'},401)
+  const body=await c.req.json<any>(),login=String(body.login||'').trim().toLowerCase(),name=String(body.name||'').trim(),passwordHash=String(body.password_hash||'')
+  if(!login||!name||!/^\$2[aby]\$/.test(passwordHash))return c.json({detail:'Owner account details are invalid'},400)
+  await c.env.DB.prepare('INSERT INTO cloud_owner(id,login,name,password_hash,updated_at) VALUES(1,?1,?2,?3,CURRENT_TIMESTAMP) ON CONFLICT(id) DO UPDATE SET login=excluded.login,name=excluded.name,password_hash=excluded.password_hash,updated_at=CURRENT_TIMESTAMP').bind(login,name,passwordHash).run()
+  return c.json({ok:true,login,name})
 })
 
 app.all('*',c=>c.json({detail:'Route not found'},404))

@@ -33,7 +33,7 @@ DATA_DIR=Path(os.getenv("BIDZY_DATA_DIR",Path(__file__).resolve().parent.parent)
 default_database_url="sqlite:////tmp/bidzy-demo.db" if os.getenv("VERCEL") else f"sqlite:///{(DATA_DIR/'novastock.db').as_posix()}"
 DATABASE_URL=os.getenv("DATABASE_URL",default_database_url).replace("postgres://","postgresql+psycopg://",1)
 SECRET=os.getenv("JWT_SECRET","local-development-secret-change-me")
-APP_VERSION=os.getenv("BIDZY_APP_VERSION","2.5.3")
+APP_VERSION=os.getenv("BIDZY_APP_VERSION","2.5.4")
 UPLOAD_DIR=Path("/tmp/bidzy-uploads") if os.getenv("VERCEL") else DATA_DIR/"uploads"
 UPLOAD_DIR.mkdir(parents=True,exist_ok=True)
 engine=create_engine(DATABASE_URL,connect_args={"check_same_thread":False} if DATABASE_URL.startswith("sqlite") else {},pool_pre_ping=True)
@@ -256,6 +256,28 @@ def fetch_cloud_account(login:str):
     request_data=urllib.request.Request(f"{cloud_url}/api/sync/account?login={urllib.parse.quote(login)}",headers=headers)
     with urllib.request.urlopen(request_data,timeout=12) as response:return json.loads(response.read().decode()).get("account")
 
+def authenticate_cloud_owner(login:str,password:str):
+    cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");api_key=os.getenv("SYNC_API_KEY","")
+    if not cloud_url or not (api_key or os.getenv("DEVICE_CREDENTIAL")):return None
+    device=device_identity();headers=device_headers(device,api_key)
+    registration=urllib.request.Request(f"{cloud_url}/api/device/register",data=json.dumps({**device,"branch":""}).encode(),headers={**headers,"Content-Type":"application/json"},method="POST")
+    with urllib.request.urlopen(registration,timeout=12) as response:status_result=json.loads(response.read().decode())
+    if status_result.get("status")!="approved":raise HTTPException(status_code=403,detail="This laptop is awaiting CEO approval")
+    request_data=urllib.request.Request(f"{cloud_url}/api/sync/owner/authenticate",data=json.dumps({"login":login,"password":password}).encode(),headers={**headers,"Content-Type":"application/json"},method="POST")
+    with urllib.request.urlopen(request_data,timeout=12) as response:return json.loads(response.read().decode()).get("account")
+
+def change_cloud_owner_password(login:str,name:str,current_password:str,password_hash:str):
+    cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");api_key=os.getenv("SYNC_API_KEY","")
+    if not cloud_url:raise HTTPException(status_code=400,detail="Cloud synchronization is not configured")
+    device=device_identity();headers={**device_headers(device,api_key),"Content-Type":"application/json"}
+    request_data=urllib.request.Request(f"{cloud_url}/api/sync/owner/change-password",data=json.dumps({"login":login,"name":name,"current_password":current_password,"password_hash":password_hash}).encode(),headers=headers,method="POST")
+    try:
+        with urllib.request.urlopen(request_data,timeout=15) as response:return json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        try:detail=json.loads(exc.read().decode()).get("detail","Cloud password update was rejected")
+        except Exception:detail="Cloud password update was rejected"
+        raise HTTPException(status_code=exc.code,detail=detail) from exc
+
 def normalize_login(value:str):
     value=value.strip().lower()
     return value if '@' in value else value.replace(' ', '').replace('-', '').replace('(', '').replace(')', '')
@@ -287,6 +309,16 @@ def health(): return {"status":"ok","service":"Bidzy"}
 def login(data:LoginIn,db:Session=Depends(get_db)):
     login_value=normalize_login(data.email)
     user=db.scalar(select(User).where(User.email==login_value))
+    if not user or not pwd.verify(data.password,user.password_hash):
+        try:
+            owner=authenticate_cloud_owner(login_value,data.password)
+            if owner:
+                user=user if user and user.role=="admin" else db.scalar(select(User).where(User.role=="admin"))
+                if user:
+                    user.name=str(owner.get("name",user.name));user.email=login_value;user.password_hash=pwd.hash(data.password);user.active=True;user.deleted_at=None;user.must_change_password=False;db.commit();db.refresh(user)
+        except HTTPException as exc:
+            if exc.status_code==403:raise
+        except (urllib.error.HTTPError,urllib.error.URLError,TimeoutError,ValueError):pass
     if not user or user.role!="admin":
         try:
             remote=fetch_cloud_account(login_value)
@@ -324,7 +356,11 @@ async def upload_profile_photo(photo:UploadFile=File(...),user:User=Depends(curr
 @app.post("/api/auth/change-password")
 def change_password(data:PasswordIn,user:User=Depends(current_user),db:Session=Depends(get_db)):
     if not pwd.verify(data.current_password,user.password_hash): raise HTTPException(status_code=400,detail="Current password is incorrect")
-    user.password_hash=pwd.hash(data.new_password);user.must_change_password=False;queue_user_sync(db,user,user.id);audit(db,user.id,"password_change","Password changed");db.commit()
+    new_hash=pwd.hash(data.new_password)
+    if user.role=="admin":change_cloud_owner_password(user.email,user.name,data.current_password,new_hash)
+    user.password_hash=new_hash;user.must_change_password=False
+    if user.role!="admin":queue_user_sync(db,user,user.id)
+    audit(db,user.id,"password_change","Password changed");db.commit()
     return {"ok":True}
 @app.post("/api/users",status_code=201)
 def create_user(data:UserIn,owner:User=Depends(admin),db:Session=Depends(get_db)):
