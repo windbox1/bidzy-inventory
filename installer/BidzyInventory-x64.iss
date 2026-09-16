@@ -1,5 +1,5 @@
 #define MyAppName "Bidzy Inventory"
-#define MyAppVersion "2.5.4"
+#define MyAppVersion "2.5.5"
 #define MyAppPublisher "Bidzy Computers Limited"
 #define MyAppExeName "BidzyInventory.exe"
 
@@ -32,10 +32,12 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 [Files]
 Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\CLIENT_INSTALLATION.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\prerequisites\MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
 
 [Icons]
 Name: "{autoprograms}\Bidzy Inventory"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\Bidzy Inventory"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
+Filename: "{tmp}\MicrosoftEdgeWebview2Setup.exe"; Parameters: "/silent /install"; StatusMsg: "Installing or repairing Microsoft Edge WebView2..."; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch Bidzy Inventory"; Flags: nowait postinstall skipifsilent
