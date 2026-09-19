@@ -400,6 +400,7 @@ function SyncStatus({ token, user }: { token: string; user: User }) {
     runAuto = () =>
       navigator.onLine &&
       request("/api/sync/run", token, { method: "POST" })
+        .then(() => window.dispatchEvent(new Event("bidzy-sync-complete")))
         .catch((e) => setError((e as Error).message))
         .finally(load);
   useEffect(() => {
@@ -424,6 +425,7 @@ function SyncStatus({ token, user }: { token: string; user: User }) {
     setError("");
     try {
       await request("/api/sync/run", token, { method: "POST" });
+      window.dispatchEvent(new Event("bidzy-sync-complete"));
       await load();
     } catch (e) {
       setError((e as Error).message);
@@ -793,6 +795,10 @@ function useProducts(token: string) {
   };
   useEffect(() => {
     load();
+    const refresh=()=>load(),timer=window.setInterval(refresh,10000);
+    window.addEventListener("focus",refresh);
+    window.addEventListener("bidzy-sync-complete",refresh);
+    return()=>{window.clearInterval(timer);window.removeEventListener("focus",refresh);window.removeEventListener("bidzy-sync-complete",refresh)};
   }, [token]);
   return { products, loading, error, load };
 }
@@ -896,6 +902,7 @@ function Inventory({
             placeholder="Search inventory…"
           />
         </label>
+        <button className="link" onClick={load}><RefreshCw /> Refresh products</button>
         {(error || actionError) && (
           <div className="form-error">{error || actionError}</div>
         )}
@@ -1842,6 +1849,9 @@ function POS({ token, user }: { token: string; user: User }) {
             placeholder="Search name, SKU or category"
           />
         </label>
+        <button className="link" onClick={load}>
+          <RefreshCw /> Refresh products
+        </button>
         <div className="products">
           {products
             .filter((p) =>
@@ -1850,7 +1860,7 @@ function POS({ token, user }: { token: string; user: User }) {
                 .includes(query.toLowerCase()),
             )
             .map((p) => (
-              <button disabled={!p.stock} onClick={() => add(p)} key={p.id}>
+              <button disabled={!p.stock || p.selling_price<=0} onClick={() => add(p)} key={p.id}>
                 <i>
                   {p.category === "Laptops"
                     ? "▰"
@@ -1862,7 +1872,7 @@ function POS({ token, user }: { token: string; user: User }) {
                   <small>{p.category}</small>
                   <b>{p.name}</b>
                   <em>{p.sku}</em>
-                  <strong>{money(p.selling_price)}</strong>
+                  <strong>{p.selling_price>0?money(p.selling_price):"Awaiting CEO price"}</strong>
                   <u className={p.stock <= p.reorder_level ? "low" : ""}>
                     {p.stock} in stock
                   </u>
