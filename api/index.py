@@ -122,6 +122,18 @@ class StockAdjustment(Base):
     note:Mapped[str]=mapped_column(String(255),default="")
     photo_url:Mapped[str|None]=mapped_column(String(255),nullable=True)
     created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
+class Debt(Base):
+    __tablename__="debts"
+    id:Mapped[int]=mapped_column(primary_key=True)
+    debtor_name:Mapped[str]=mapped_column(String(140),index=True)
+    phone:Mapped[str]=mapped_column(String(30),default="")
+    amount:Mapped[Decimal]=mapped_column(Numeric(14,2))
+    branch_id:Mapped[int|None]=mapped_column(ForeignKey("branches.id"),nullable=True,index=True)
+    created_by:Mapped[int]=mapped_column(ForeignKey("users.id"))
+    note:Mapped[str]=mapped_column(String(255),default="")
+    debt_date:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
+    paid_at:Mapped[datetime|None]=mapped_column(DateTime,nullable=True,index=True)
+    paid_by:Mapped[int|None]=mapped_column(ForeignKey("users.id"),nullable=True)
 class AuditLog(Base):
     __tablename__="audit_logs"
     id:Mapped[int]=mapped_column(primary_key=True)
@@ -295,11 +307,13 @@ class ProfileIn(BaseModel): name:str=Field(min_length=2,max_length=100)
 class BranchIn(BaseModel): name:str=Field(min_length=2,max_length=120); address:str=Field(min_length=4,max_length=255)
 class UserIn(BaseModel): name:str; phone:str; temporary_password:str=Field(min_length=8); role:Literal["manager","sales"]="sales"; branch_id:int
 class PasswordIn(BaseModel): current_password:str; new_password:str=Field(min_length=8)
-class ProductIn(BaseModel): name:str; sku:str; category:str; branch_id:int|None=None; stock:int=Field(ge=0); reorder_level:int=Field(ge=0,default=5); cost_price:Decimal=Field(gt=0); selling_price:Decimal=Field(gt=0)
+class ProductIn(BaseModel): name:str; sku:str; category:str; branch_id:int|None=None; stock:int=Field(ge=0); reorder_level:int=Field(ge=0,default=5); cost_price:Decimal|None=None; selling_price:Decimal|None=None
+class ProductPriceIn(BaseModel): cost_price:Decimal=Field(ge=0); selling_price:Decimal=Field(gt=0)
 class SaleLine(BaseModel): product_id:int; quantity:int=Field(gt=0)
 class SaleIn(BaseModel): customer_id:int|None=None; discount:Decimal=Field(ge=0,default=0); payment_method:Literal["cash","transfer","card"]="cash"; items:list[SaleLine]=Field(min_length=1)
 class AdjustmentIn(BaseModel): product_id:int; quantity_change:int; reason:Literal["received","damaged","returned","correction"]; note:str=""
 class CustomerIn(BaseModel): name:str=Field(min_length=2); phone:str=""; email:str=""
+class DebtIn(BaseModel): debtor_name:str=Field(min_length=2,max_length=140); phone:str=""; amount:Decimal=Field(gt=0); branch_id:int|None=None; note:str=Field(default="",max_length=255); debt_date:datetime
 class SettingsIn(BaseModel): company_name:str=Field(min_length=2); owner_name:str=""; address:str=""; phone:str=""; email:str=""; receipt_footer:str="Thank you for your patronage."; low_stock_email:bool=True
 class DeviceStatusIn(BaseModel): status:Literal["approved","disabled"]; branch:str|None=None
 
@@ -432,9 +446,18 @@ def list_products(q:str="",branch_id:int|None=None,db:Session=Depends(get_db),us
 def create_product(data:ProductIn,owner:User=Depends(manager_or_admin),db:Session=Depends(get_db)):
     if db.scalar(select(Product).where(Product.sku==data.sku.upper())): raise HTTPException(status_code=409,detail="SKU already exists")
     values=data.model_dump();values["sku"]=data.sku.upper();values["branch_id"]=owner.branch_id if owner.role=="manager" else data.branch_id
+    if owner.role=="manager": values["cost_price"]=Decimal("0");values["selling_price"]=Decimal("0")
+    elif values["cost_price"] is None or values["selling_price"] is None or values["selling_price"]<=0: raise HTTPException(status_code=422,detail="CEO must enter a valid selling price")
     if not values["branch_id"] or not db.get(Branch,values["branch_id"]): raise HTTPException(status_code=400,detail="Select a valid branch")
     product=Product(**values);db.add(product);db.flush();branch=db.get(Branch,product.branch_id);queue_sync(db,"product.created",str(product.id),product.branch_id,owner.id,{"product_id":product.id,"name":product.name,"sku":product.sku,"category":product.category,"branch":branch.name if branch else "Unassigned","stock":product.stock,"reorder_level":product.reorder_level,"cost_price":product.cost_price,"selling_price":product.selling_price,"created_by":owner.name});audit(db,owner.id,"product_created",product.sku);db.commit();db.refresh(product)
     return {"id":product.id,"name":product.name,"sku":product.sku,"category":product.category,"branch_id":product.branch_id,"stock":product.stock,"reorder_level":product.reorder_level,"cost_price":product.cost_price,"selling_price":product.selling_price}
+@app.patch("/api/products/{product_id}/price")
+def price_product(product_id:int,data:ProductPriceIn,owner:User=Depends(admin),db:Session=Depends(get_db)):
+    product=db.get(Product,product_id)
+    if not product or not product.active: raise HTTPException(status_code=404,detail="Product not found")
+    product.cost_price=data.cost_price;product.selling_price=data.selling_price;branch=db.get(Branch,product.branch_id) if product.branch_id else None
+    queue_sync(db,"product.created",str(product.id),product.branch_id,owner.id,{"product_id":product.id,"name":product.name,"sku":product.sku,"category":product.category,"branch":branch.name if branch else "Unassigned","stock":product.stock,"reorder_level":product.reorder_level,"cost_price":product.cost_price,"selling_price":product.selling_price,"created_by":owner.name})
+    audit(db,owner.id,"product_price_set",f"{product.sku}: {product.selling_price}");db.commit();return {"ok":True}
 @app.put("/api/products/{product_id}")
 def update_product(product_id:int,data:ProductIn,owner:User=Depends(admin),db:Session=Depends(get_db)):
     product=db.get(Product,product_id)
@@ -461,6 +484,7 @@ def create_sale(data:SaleIn,user:User=Depends(current_user),db:Session=Depends(g
     for item in data.items:
         product=products_by_id.get(item.product_id)
         if not product or product.stock<item.quantity: raise HTTPException(status_code=409,detail=f"Insufficient stock for product {item.product_id}")
+        if product.selling_price<=0: raise HTTPException(status_code=409,detail=f"{product.name} is awaiting CEO pricing")
         if user.role!="admin" and product.branch_id!=user.branch_id: raise HTTPException(status_code=403,detail="Product belongs to another branch")
         subtotal+=product.selling_price*item.quantity;lines.append((product,item))
     branch_ids={product.branch_id for product,item in lines}
@@ -514,6 +538,27 @@ def list_adjustments(user:User=Depends(manager_or_admin),db:Session=Depends(get_
 def list_customers(db:Session=Depends(get_db),_:User=Depends(current_user)):
     rows=db.scalars(select(Customer).order_by(Customer.name)).all()
     return [{"id":c.id,"name":c.name,"phone":c.phone or "","email":c.email or ""} for c in rows]
+@app.get("/api/debts")
+def list_debts(user:User=Depends(current_user),db:Session=Depends(get_db)):
+    stmt=select(Debt,Branch.name,User.name).outerjoin(Branch,Debt.branch_id==Branch.id).join(User,Debt.created_by==User.id)
+    if user.role!="admin": stmt=stmt.where(Debt.branch_id==user.branch_id)
+    rows=db.execute(stmt.order_by(Debt.paid_at.is_not(None),Debt.debt_date.desc())).all()
+    return [{"id":d.id,"debtor_name":d.debtor_name,"phone":d.phone,"amount":d.amount,"branch_id":d.branch_id,"branch":branch or "Unassigned","created_by":creator,"note":d.note,"debt_date":d.debt_date,"paid_at":d.paid_at,"status":"paid" if d.paid_at else "outstanding"} for d,branch,creator in rows]
+@app.post("/api/debts",status_code=201)
+def create_debt(data:DebtIn,user:User=Depends(current_user),db:Session=Depends(get_db)):
+    branch_id=data.branch_id if user.role=="admin" else user.branch_id;branch=db.get(Branch,branch_id) if branch_id else None
+    if not branch: raise HTTPException(status_code=400,detail="Select a valid branch")
+    debt=Debt(**data.model_dump(exclude={"branch_id"}),branch_id=branch_id,created_by=user.id);db.add(debt);db.flush()
+    queue_sync(db,"debt.upserted",str(debt.id),branch_id,user.id,{"debt_id":debt.id,"debtor_name":debt.debtor_name,"phone":debt.phone,"amount":debt.amount,"branch":branch.name,"created_by":user.name,"note":debt.note,"debt_date":debt.debt_date.isoformat(),"paid_at":None})
+    audit(db,user.id,"debt_created",f"{debt.debtor_name}: {debt.amount}");db.commit();db.refresh(debt);return {"id":debt.id}
+@app.patch("/api/debts/{debt_id}/paid")
+def pay_debt(debt_id:int,user:User=Depends(current_user),db:Session=Depends(get_db)):
+    debt=db.get(Debt,debt_id)
+    if not debt or (user.role!="admin" and debt.branch_id!=user.branch_id): raise HTTPException(status_code=404,detail="Debt not found")
+    if debt.paid_at: raise HTTPException(status_code=409,detail="Debt is already marked as paid")
+    debt.paid_at=datetime.utcnow();debt.paid_by=user.id;branch=db.get(Branch,debt.branch_id);creator=db.get(User,debt.created_by)
+    queue_sync(db,"debt.upserted",str(debt.id),debt.branch_id,user.id,{"debt_id":debt.id,"debtor_name":debt.debtor_name,"phone":debt.phone,"amount":debt.amount,"branch":branch.name if branch else "Unassigned","created_by":creator.name if creator else "Unknown","note":debt.note,"debt_date":debt.debt_date.isoformat(),"paid_at":debt.paid_at.isoformat(),"paid_by":user.name})
+    audit(db,user.id,"debt_paid",f"{debt.debtor_name}: {debt.amount}");db.commit();return {"ok":True,"paid_at":debt.paid_at}
 @app.post("/api/customers",status_code=201)
 def create_customer(data:CustomerIn,user:User=Depends(sales_or_admin),db:Session=Depends(get_db)):
     customer=Customer(**data.model_dump());db.add(customer);audit(db,user.id,"customer_created",data.name);db.commit();db.refresh(customer)

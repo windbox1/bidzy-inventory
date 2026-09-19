@@ -90,6 +90,21 @@ CREATE TABLE IF NOT EXISTS cloud_owner (
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS cloud_debts (
+  branch_name TEXT NOT NULL,
+  local_debt_id TEXT NOT NULL,
+  debtor_name TEXT NOT NULL,
+  phone TEXT NOT NULL DEFAULT '',
+  amount REAL NOT NULL,
+  created_by TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  debt_date TEXT NOT NULL,
+  paid_at TEXT,
+  paid_by TEXT,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY(branch_name,local_debt_id)
+);
+
 INSERT OR IGNORE INTO device_registry(device_id,status,first_seen,last_seen)
 SELECT device_id,'approved',MIN(received_at),MAX(received_at) FROM sync_events GROUP BY device_id;
 
@@ -100,3 +115,4 @@ CREATE INDEX IF NOT EXISTS idx_cloud_products_branch ON cloud_products(branch_na
 CREATE INDEX IF NOT EXISTS idx_cloud_stock_branch_sku ON cloud_stock_movements(branch_name,sku);
 CREATE INDEX IF NOT EXISTS idx_device_registry_status ON device_registry(status,last_seen);
 CREATE INDEX IF NOT EXISTS idx_cloud_users_branch_active ON cloud_users(branch_name,active);
+CREATE INDEX IF NOT EXISTS idx_cloud_debts_branch_status ON cloud_debts(branch_name,paid_at,debt_date);

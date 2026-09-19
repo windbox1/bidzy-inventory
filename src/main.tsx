@@ -37,6 +37,7 @@ type Page =
   | "Cloud Overview"
   | "Devices"
   | "Customers"
+  | "Debts"
   | "Branches"
   | "Staff & Access"
   | "Reports"
@@ -159,6 +160,7 @@ function App() {
           "Cloud Overview",
           "Devices",
           "Customers",
+          "Debts",
           "Branches",
           "Staff & Access",
           "Reports",
@@ -173,6 +175,7 @@ function App() {
             "Point of Sale",
             "Inventory",
             "Customers",
+            "Debts",
             "Stock Adjustments",
             "My Profile",
           ]
@@ -181,6 +184,7 @@ function App() {
             "Point of Sale",
             "Inventory",
             "Customers",
+            "Debts",
             "My Profile",
           ];
   const logout = () => {
@@ -307,6 +311,8 @@ function App() {
           <Staff token={token} />
         ) : page === "Customers" ? (
           <Customers token={token} user={user} />
+        ) : page === "Debts" ? (
+          <Debts token={token} user={user} />
         ) : page === "Stock Adjustments" ? (
           <Adjustments token={token} user={user} />
         ) : page === "Reports" ? (
@@ -807,7 +813,8 @@ function Inventory({
     [actionError, setActionError] = useState(""),
     [cloudProducts, setCloudProducts] = useState<any[]>([]),
     [cloudError, setCloudError] = useState(""),
-    [cloudLoading, setCloudLoading] = useState(false);
+    [cloudLoading, setCloudLoading] = useState(false),
+    [pricing, setPricing] = useState<Product | null>(null);
   useEffect(() => {
     if (user.role !== "admin") return;
     let active = true;
@@ -903,7 +910,7 @@ function Inventory({
                 {user.role === "admin" && <th>Branch</th>}
                 <th>SKU</th>
                 <th>Stock units</th>
-                {canAdd && <th>Cost</th>}
+                {user.role === "admin" && <th>Cost</th>}
                 <th>Unit value</th>
                 <th>Total value</th>
                 <th>Margin</th>
@@ -930,24 +937,24 @@ function Inventory({
                       {p.stock} units
                     </em>
                   </td>
-                  {canAdd && <td>{money(p.cost_price)}</td>}
+                  {user.role === "admin" && <td>{money(p.cost_price)}</td>}
                   <td>
-                    <b>{money(p.unit_value || p.selling_price)}</b>
+                    <b>{p.selling_price > 0 ? money(p.selling_price) : "Awaiting CEO price"}</b>
                   </td>
                   <td>
                     <strong>
-                      {money(p.total_value || p.stock * p.selling_price)}
+                      {p.selling_price > 0 ? money(p.stock * p.selling_price) : "—"}
                     </strong>
                   </td>
                   <td>
-                    {Math.round(
+                    {p.selling_price > 0 ? Math.round(
                       ((p.selling_price - p.cost_price) / p.selling_price) *
                         100,
-                    )}
-                    %
+                    )+"%" : "—"}
                   </td>
                   {canDelete && (
                     <td>
+                      <button className="link" onClick={() => setPricing(p)}>Set price</button>
                       <button
                         className="delete-action"
                         onClick={() => removeProduct(p)}
@@ -1006,6 +1013,7 @@ function Inventory({
           }}
         />
       )}
+      {pricing && <PriceModal token={token} product={pricing} close={() => setPricing(null)} saved={() => {setPricing(null);load();}} />}
     </div>
   );
 }
@@ -1039,8 +1047,8 @@ function ProductModal({
             user.role === "manager" ? user.branch_id : Number(f.get("branch")),
           stock: Number(f.get("stock")),
           reorder_level: Number(f.get("reorder")),
-          cost_price: Number(f.get("cost")),
-          selling_price: Number(f.get("price")),
+          cost_price: user.role === "admin" ? Number(f.get("cost")) : null,
+          selling_price: user.role === "admin" ? Number(f.get("price")) : null,
         }),
       });
       saved();
@@ -1109,14 +1117,14 @@ function ProductModal({
               required
             />
           </label>
-          <label>
+          {user.role === "admin" && <label>
             Cost price
             <input name="cost" type="number" min="1" required />
-          </label>
-          <label>
+          </label>}
+          {user.role === "admin" && <label>
             Selling price
             <input name="price" type="number" min="1" required />
-          </label>
+          </label>}
         </div>
         <div className="modal-actions">
           <button type="button" onClick={close}>
@@ -1127,6 +1135,21 @@ function ProductModal({
       </form>
     </div>
   );
+}
+
+function PriceModal({token,product,close,saved}:{token:string;product:Product;close:()=>void;saved:()=>void}) {
+  const [error,setError]=useState("");
+  async function submit(e:FormEvent<HTMLFormElement>){e.preventDefault();const f=new FormData(e.currentTarget);try{await request(`/api/products/${product.id}/price`,token,{method:"PATCH",body:JSON.stringify({cost_price:Number(f.get("cost")),selling_price:Number(f.get("price"))})});saved()}catch(e){setError((e as Error).message)}}
+  return <div className="modal-back"><form className="modal" onSubmit={submit}><button type="button" className="modal-x" onClick={close}><X /></button><small>CEO PRICING CONTROL</small><h2>Set price for {product.name}</h2>{error&&<div className="form-error">{error}</div>}<div className="form-grid"><label>Cost price<input name="cost" type="number" min="0" step="0.01" defaultValue={product.cost_price} required /></label><label>Selling price<input name="price" type="number" min="0.01" step="0.01" defaultValue={product.selling_price||""} required /></label></div><div className="modal-actions"><button type="button" onClick={close}>Cancel</button><button>Save price</button></div></form></div>
+}
+
+function Debts({token,user}:{token:string;user:User}) {
+  const [rows,setRows]=useState<any[]>([]),[branches,setBranches]=useState<Branch[]>([]),[error,setError]=useState(""),[show,setShow]=useState(false);
+  const load=()=>request("/api/debts",token).then(setRows).catch(e=>setError(e.message));
+  useEffect(()=>{load();if(user.role==="admin")request("/api/branches",token).then(setBranches)},[token]);
+  async function add(e:FormEvent<HTMLFormElement>){e.preventDefault();const f=new FormData(e.currentTarget);try{await request("/api/debts",token,{method:"POST",body:JSON.stringify({debtor_name:f.get("name"),phone:f.get("phone"),amount:Number(f.get("amount")),branch_id:user.role==="admin"?Number(f.get("branch")):user.branch_id,note:f.get("note"),debt_date:new Date(String(f.get("date"))+"T12:00:00").toISOString()})});setShow(false);load()}catch(e){setError((e as Error).message)}}
+  async function paid(row:any){if(!window.confirm(`Mark ${row.debtor_name}'s debt of ${money(row.amount)} as fully paid?`))return;try{await request(`/api/debts/${row.id}/paid`,token,{method:"PATCH",body:"{}"});load()}catch(e){setError((e as Error).message)}}
+  return <div className="content"><div className="toolbar"><div><button className="selected">Outstanding <b>{rows.filter(r=>!r.paid_at).length}</b></button><button>Paid <b>{rows.filter(r=>r.paid_at).length}</b></button></div><button className="primary" onClick={()=>setShow(true)}>Add debt record</button></div>{error&&<div className="form-error">{error}</div>}<section className="panel inventory"><table><thead><tr><th>Debtor</th><th>Branch</th><th>Amount</th><th>Date debt taken</th><th>Date paid</th><th>Status / action</th></tr></thead><tbody>{rows.map(r=><tr key={r.id}><td><b>{r.debtor_name}</b><small>{r.phone||r.note}</small></td><td>{r.branch}</td><td><b>{money(r.amount)}</b></td><td>{new Date(r.debt_date).toLocaleDateString()}</td><td>{r.paid_at?new Date(r.paid_at).toLocaleString():"—"}</td><td>{r.paid_at?<em className="stock">Paid</em>:<button className="primary" onClick={()=>paid(r)}>Debt paid</button>}</td></tr>)}</tbody></table>{!rows.length&&<p className="empty-note">No debt records yet.</p>}</section>{show&&<div className="modal-back"><form className="modal" onSubmit={add}><button type="button" className="modal-x" onClick={()=>setShow(false)}><X /></button><small>NEW DEBT RECORD</small><h2>Add debtor</h2><div className="form-grid"><label>Debtor name<input name="name" required /></label><label>Phone number<input name="phone" /></label><label>Amount owed<input name="amount" type="number" min="0.01" step="0.01" required /></label><label>Date debt taken<input name="date" type="date" defaultValue={new Date().toISOString().slice(0,10)} required /></label>{user.role==="admin"&&<label>Branch<select name="branch" required><option value="">Select branch</option>{branches.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}</select></label>}<label>Note<input name="note" /></label></div><div className="modal-actions"><button type="button" onClick={()=>setShow(false)}>Cancel</button><button>Save debt</button></div></form></div>}</div>
 }
 
 function Branches({ token }: { token: string }) {
@@ -3316,6 +3339,7 @@ function icon(p: Page) {
     "Cloud Overview": <Activity />,
     Devices: <Laptop />,
     Customers: <Users />,
+    Debts: <Activity />,
     Branches: <Boxes />,
     "Staff & Access": <Users />,
     Reports: <BarChart3 />,

@@ -48,15 +48,16 @@ app.post('/api/password',async c=>{
 })
 app.get('/api/overview',async c=>{
   const start=c.req.query('start')||'0001-01-01',end=c.req.query('end')||'9999-12-31'
-  const [summary,sales,inventory,devices,staff,branches]=await Promise.all([
+  const [summary,sales,inventory,devices,staff,branches,debts]=await Promise.all([
     c.env.DB.prepare('SELECT COUNT(*) AS transactions,COALESCE(SUM(total),0) AS revenue,COALESCE(SUM(discount),0) AS discounts,MAX(received_at) AS last_received FROM cloud_sales WHERE date(sold_at)>=date(?1) AND date(sold_at)<=date(?2)').bind(start,end).first(),
     c.env.DB.prepare('SELECT invoice_no,branch_name AS branch,customer_name AS customer,user_name AS user,user_role AS role,total,discount,payment_method,sold_at,received_at,items_json FROM cloud_sales WHERE date(sold_at)>=date(?1) AND date(sold_at)<=date(?2) ORDER BY sold_at DESC LIMIT 5000').bind(start,end).all(),
     c.env.DB.prepare(inventorySql).all(),
     c.env.DB.prepare("SELECT device_id,device_name,activation_code,branch_name AS branch,architecture,app_version,status,last_seen FROM device_registry ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END,last_seen DESC").all(),
     c.env.DB.prepare('SELECT login,name,role,branch_name AS branch,active,updated_at FROM cloud_users ORDER BY name').all(),
-    c.env.DB.prepare("SELECT branch_name AS name FROM device_registry WHERE branch_name!='Unassigned' UNION SELECT branch_name FROM cloud_products UNION SELECT branch_name FROM cloud_users ORDER BY name").all()
+    c.env.DB.prepare("SELECT branch_name AS name FROM device_registry WHERE branch_name!='Unassigned' UNION SELECT branch_name FROM cloud_products UNION SELECT branch_name FROM cloud_users ORDER BY name").all(),
+    c.env.DB.prepare('SELECT branch_name AS branch,local_debt_id AS id,debtor_name,phone,amount,created_by,note,debt_date,paid_at,paid_by,updated_at FROM cloud_debts ORDER BY paid_at IS NOT NULL,debt_date DESC').all()
   ])
-  return c.json({summary,sales:sales.results,inventory:inventory.results,devices:devices.results,staff:staff.results,branches:branches.results,updated_at:new Date().toISOString(),sales_limit:5000})
+  return c.json({summary,sales:sales.results,inventory:inventory.results,devices:devices.results,staff:staff.results,branches:branches.results,debts:debts.results,updated_at:new Date().toISOString(),sales_limit:5000})
 })
 app.patch('/api/devices/:id',async c=>{
   const b=await c.req.json<any>(),branch=String(b.branch||'').trim()
@@ -83,10 +84,21 @@ app.post('/api/products',async c=>{
   const id=crypto.randomUUID()
   await c.env.DB.prepare('INSERT INTO cloud_products(event_id,local_product_id,sku,name,category,branch_name,stock,reorder_level,cost_price,selling_price,created_by,device_id,updated_at) VALUES(?1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)').bind(id,sku,name,String(b.category||'').trim(),branch,stock,reorder,cost,price,c.get('owner').name,'CEO-PHONE',new Date().toISOString()).run();return c.json({ok:true},201)
 })
+app.post('/api/debts',async c=>{
+  const b=await c.req.json<any>(),branch=String(b.branch||'').trim(),name=String(b.debtor_name||'').trim(),amount=Number(b.amount),date=String(b.debt_date||'')
+  if(!branch||!name||!Number.isFinite(amount)||amount<=0||!/^\d{4}-\d{2}-\d{2}$/.test(date))return c.json({detail:'Enter a debtor, branch, valid amount and debt date'},400)
+  const id=crypto.randomUUID()
+  await c.env.DB.prepare('INSERT INTO cloud_debts(branch_name,local_debt_id,debtor_name,phone,amount,created_by,note,debt_date) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)').bind(branch,id,name,String(b.phone||''),amount,c.get('owner').name,String(b.note||''),date).run()
+  return c.json({ok:true,id},201)
+})
+app.patch('/api/debts/:branch/:id/paid',async c=>{
+  const result=await c.env.DB.prepare('UPDATE cloud_debts SET paid_at=CURRENT_TIMESTAMP,paid_by=?1,updated_at=CURRENT_TIMESTAMP WHERE branch_name=?2 AND local_debt_id=?3 AND paid_at IS NULL').bind(c.get('owner').name,decodeURIComponent(c.req.param('branch')),c.req.param('id')).run()
+  return result.meta.changes?c.json({ok:true}):c.json({detail:'Debt not found or already paid'},404)
+})
 app.get('/api/export',async c=>{
-  const [sales,products,movements,staff,devices]=await Promise.all([c.env.DB.prepare('SELECT * FROM cloud_sales').all(),c.env.DB.prepare('SELECT * FROM cloud_products').all(),c.env.DB.prepare('SELECT * FROM cloud_stock_movements').all(),c.env.DB.prepare('SELECT login,name,role,branch_name,active,must_change_password,updated_at FROM cloud_users').all(),c.env.DB.prepare('SELECT device_id,device_name,branch_name,status,last_seen FROM device_registry').all()])
+  const [sales,products,movements,staff,devices,debts]=await Promise.all([c.env.DB.prepare('SELECT * FROM cloud_sales').all(),c.env.DB.prepare('SELECT * FROM cloud_products').all(),c.env.DB.prepare('SELECT * FROM cloud_stock_movements').all(),c.env.DB.prepare('SELECT login,name,role,branch_name,active,must_change_password,updated_at FROM cloud_users').all(),c.env.DB.prepare('SELECT device_id,device_name,branch_name,status,last_seen FROM device_registry').all(),c.env.DB.prepare('SELECT * FROM cloud_debts').all()])
   c.header('Content-Disposition','attachment; filename="Bidzy-cloud-records-'+new Date().toISOString().slice(0,10)+'.json"')
-  return c.json({exported_at:new Date().toISOString(),notice:'Cloud records only, not a desktop backup/restore package. Passwords and device secrets excluded.',sales:sales.results,products:products.results,stock_movements:movements.results,staff:staff.results,devices:devices.results})
+  return c.json({exported_at:new Date().toISOString(),notice:'Cloud records only, not a desktop backup/restore package. Passwords and device secrets excluded.',sales:sales.results,products:products.results,stock_movements:movements.results,staff:staff.results,devices:devices.results,debts:debts.results})
 })
 app.all('/api/*',c=>c.json({detail:'Not found'},404))
 app.all('*',async c=>{
