@@ -119,3 +119,11 @@ CREATE INDEX IF NOT EXISTS idx_cloud_debts_branch_status ON cloud_debts(branch_n
 
 CREATE TABLE IF NOT EXISTS sync_control (id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL DEFAULT 0);
 INSERT OR IGNORE INTO sync_control(id,generation) VALUES(1,0);
+
+CREATE TABLE IF NOT EXISTS cloud_user_removals (
+ login TEXT PRIMARY KEY,
+ name TEXT NOT NULL,
+ role TEXT NOT NULL,
+ branch_name TEXT NOT NULL,
+ removed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

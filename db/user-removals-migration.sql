@@ -1,0 +1,7 @@
+CREATE TABLE IF NOT EXISTS cloud_user_removals (
+ login TEXT PRIMARY KEY,
+ name TEXT NOT NULL,
+ role TEXT NOT NULL,
+ branch_name TEXT NOT NULL,
+ removed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

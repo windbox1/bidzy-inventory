@@ -36,6 +36,12 @@ try{
   // The same SKU is independent in another branch, visible to the CEO.
   await push([event('other-branch','product.created',{branch:'Branch B',name:'Pen',stock:4,cost_price:20,selling_price:25})]);
   assert.equal((await (await call('/api/ceo/inventory',undefined,ownerHeaders)).json()).products.length,2);
+  await db.prepare("INSERT INTO cloud_user_removals(login,name,role,branch_name) VALUES('removed-staff','Removed','manager','Branch A')").run();
+  assert.deepEqual((await push([event('stale-user','user.upserted',{login:'removed-staff',name:'Removed',password_hash:'stale',role:'manager',active:true})])).accepted,['stale-user']);
+  assert.equal(await db.prepare("SELECT login FROM cloud_users WHERE login='removed-staff'").first(),null);
+  assert.equal((await call('/api/sync/account?login=removed-staff')).status,403);
+  const removedAccount=(await (await call('/api/sync/accounts')).json()).accounts.find(a=>a.login==='removed-staff');
+  assert.equal(removedAccount.active,0);assert.equal(removedAccount.password_hash,'');
   await db.prepare('UPDATE sync_control SET generation=1').run();
   assert.equal((await call('/api/sync/push',{events:[opening],generation:0},ownerHeaders)).status,409);
   assert.equal((await (await call('/api/device/register',{device_id:'TEST-DEVICE'})).json()).generation,1);

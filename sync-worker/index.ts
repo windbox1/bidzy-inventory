@@ -95,6 +95,7 @@ app.post('/api/sync/push',async c=>{
     if(event.device_id!==device.device_id)continue
     if(!legacy&&!isOwner&&String(payload.branch||'')!==device.branch_name)continue
     if(await c.env.DB.prepare('SELECT id FROM sync_events WHERE id=?1').bind(event.id).first()){accepted.push(event.id);continue}
+    if(event.type==='user.upserted'&&await c.env.DB.prepare('SELECT login FROM cloud_user_removals WHERE login=?1').bind(String(payload.login||'')).first()){accepted.push(event.id);continue}
     const statements=[c.env.DB.prepare('INSERT OR IGNORE INTO sync_events(id,event_type,entity_id,branch_id,device_id,event_created_at,payload) VALUES(?1,?2,?3,?4,?5,?6,?7)').bind(event.id,event.type,event.entity_id,event.branch_id,event.device_id,event.created_at,JSON.stringify(payload))]
     if(event.type==='sale.completed')statements.push(c.env.DB.prepare('INSERT OR IGNORE INTO cloud_sales(event_id,local_sale_id,invoice_no,branch_name,customer_name,user_name,user_role,subtotal,discount,total,payment_method,sold_at,device_id,items_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)').bind(event.id,String(payload.sale_id||event.entity_id),String(payload.invoice_no||''),String(payload.branch||'Unassigned'),String(payload.customer||'Walk-in customer'),String(payload.user||'Unknown'),String(payload.role||'sales'),Number(payload.subtotal||0),Number(payload.discount||0),Number(payload.total||0),String(payload.payment_method||''),String(payload.created_at||event.created_at),event.device_id,JSON.stringify(payload.items||[])))
     if(event.type==='sale.completed'&&Array.isArray(payload.items))for(const item of payload.items as Record<string,unknown>[])statements.push(c.env.DB.prepare('INSERT OR IGNORE INTO cloud_stock_movements(movement_id,event_id,branch_name,sku,quantity_change,reason,occurred_at,device_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)').bind(`${event.id}:${String(item.sku||'')}`,event.id,String(payload.branch||'Unassigned'),String(item.sku||''),-Math.abs(Number(item.quantity||0)),'sale',String(payload.created_at||event.created_at),event.device_id))
@@ -124,6 +125,7 @@ app.get('/api/sync/account',async c=>{
   if(!device)return denied(c)
   if(device.status!=='approved')return deviceDenied(c,device.status)
   if(!device.branch_name||device.branch_name==='Unassigned')return c.json({detail:'This laptop has no branch assigned. Ask the CEO to assign its branch before signing in.'},403)
+  if(await c.env.DB.prepare('SELECT login FROM cloud_user_removals WHERE login=?1 AND branch_name=?2').bind(login,device.branch_name).first())return c.json({detail:'This staff account has been removed by the CEO'},403)
   const account=await c.env.DB.prepare('SELECT login,name,password_hash,role,branch_name AS branch,active,must_change_password,updated_at FROM cloud_users WHERE login=?1 AND branch_name=?2').bind(login,device.branch_name).first()
   if(!account)return c.json({detail:'Staff account has not synchronized yet'},404)
   return c.json({account})
@@ -136,7 +138,7 @@ app.get('/api/sync/accounts',async c=>{
   if(!device)return denied(c)
   if(device.status!=='approved')return deviceDenied(c,device.status)
   if(!device.branch_name||device.branch_name==='Unassigned')return c.json({accounts:[]})
-  const result=await c.env.DB.prepare('SELECT login,name,password_hash,role,branch_name AS branch,active,must_change_password,updated_at FROM cloud_users WHERE branch_name=?1 ORDER BY name').bind(device.branch_name).all()
+  const result=await c.env.DB.prepare("SELECT login,name,password_hash,role,branch_name AS branch,active,must_change_password,updated_at FROM cloud_users WHERE branch_name=?1 UNION ALL SELECT login,name,'' AS password_hash,role,branch_name AS branch,0 AS active,0 AS must_change_password,removed_at AS updated_at FROM cloud_user_removals WHERE branch_name=?1 ORDER BY name").bind(device.branch_name).all()
   return c.json({accounts:result.results})
 })
 
