@@ -25,7 +25,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from jose import JWTError, jwt
 from pydantic import BaseModel, Field
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text, create_engine, func, inspect, select, text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint, create_engine, func, inspect, select, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 PROJECT_DIR=Path(getattr(sys,"_MEIPASS",Path(__file__).resolve().parent.parent))
@@ -33,7 +33,7 @@ DATA_DIR=Path(os.getenv("BIDZY_DATA_DIR",Path(__file__).resolve().parent.parent)
 default_database_url="sqlite:////tmp/bidzy-demo.db" if os.getenv("VERCEL") else f"sqlite:///{(DATA_DIR/'novastock.db').as_posix()}"
 DATABASE_URL=os.getenv("DATABASE_URL",default_database_url).replace("postgres://","postgresql+psycopg://",1)
 SECRET=os.getenv("JWT_SECRET","local-development-secret-change-me")
-APP_VERSION=os.getenv("BIDZY_APP_VERSION","2.5.5")
+APP_VERSION=os.getenv("BIDZY_APP_VERSION","2.5.7")
 UPLOAD_DIR=Path("/tmp/bidzy-uploads") if os.getenv("VERCEL") else DATA_DIR/"uploads"
 UPLOAD_DIR.mkdir(parents=True,exist_ok=True)
 engine=create_engine(DATABASE_URL,connect_args={"check_same_thread":False} if DATABASE_URL.startswith("sqlite") else {},pool_pre_ping=True)
@@ -52,6 +52,7 @@ class Passwords:
 
 pwd=Passwords()
 bearer=HTTPBearer()
+cloud_admin_tokens:dict[int,str]={}
 
 class Base(DeclarativeBase): pass
 class Branch(Base):
@@ -75,9 +76,10 @@ class User(Base):
     deleted_at:Mapped[datetime|None]=mapped_column(DateTime,nullable=True)
 class Product(Base):
     __tablename__="products"
+    __table_args__=(UniqueConstraint("branch_id","sku",name="uq_product_branch_sku"),)
     id:Mapped[int]=mapped_column(primary_key=True)
     name:Mapped[str]=mapped_column(String(160),index=True)
-    sku:Mapped[str]=mapped_column(String(80),unique=True,index=True)
+    sku:Mapped[str]=mapped_column(String(80),index=True)
     category:Mapped[str]=mapped_column(String(80))
     branch_id:Mapped[int|None]=mapped_column(ForeignKey("branches.id"),nullable=True,index=True)
     stock:Mapped[int]=mapped_column(Integer,default=0)
@@ -154,6 +156,11 @@ class SyncOutbox(Base):
     last_error:Mapped[str]=mapped_column(String(255),default="")
     created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
     synced_at:Mapped[datetime|None]=mapped_column(DateTime,nullable=True)
+class SyncControl(Base):
+    __tablename__="sync_control"
+    id:Mapped[int]=mapped_column(primary_key=True,default=1)
+    generation:Mapped[int]=mapped_column(Integer,default=0)
+
 class CompanySettings(Base):
     __tablename__="company_settings"
     id:Mapped[int]=mapped_column(primary_key=True,default=1)
@@ -165,6 +172,28 @@ class CompanySettings(Base):
     receipt_footer:Mapped[str]=mapped_column(String(255),default="Thank you for your purchase.")
     low_stock_email:Mapped[bool]=mapped_column(Boolean,default=True)
 
+def migrate_branch_skus():
+    if not DATABASE_URL.startswith("sqlite") or "products" not in inspect(engine).get_table_names():return
+    unique=inspect(engine).get_unique_constraints("products")
+    if not any(item["column_names"]==["sku"] for item in unique):return
+    from sqlalchemy.schema import CreateTable
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA foreign_keys=OFF");connection.commit()
+        transaction=connection.begin()
+        try:
+            ddl=str(CreateTable(Product.__table__).compile(engine)).replace("CREATE TABLE products", "CREATE TABLE products_branch_migration",1)
+            connection.exec_driver_sql(ddl)
+            columns=",".join(column.name for column in Product.__table__.columns)
+            connection.exec_driver_sql(f"INSERT INTO products_branch_migration ({columns}) SELECT {columns} FROM products")
+            connection.exec_driver_sql("DROP TABLE products")
+            connection.exec_driver_sql("ALTER TABLE products_branch_migration RENAME TO products")
+            for index in Product.__table__.indexes:index.create(connection)
+            transaction.commit()
+        except Exception:
+            transaction.rollback();raise
+        finally:connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+
+migrate_branch_skus()
 Base.metadata.create_all(engine)
 for table_name in ("users","products","sales"):
     if table_name in inspect(engine).get_table_names() and "branch_id" not in {c["name"] for c in inspect(engine).get_columns(table_name)}:
@@ -221,12 +250,14 @@ def get_db():
     db=SessionLocal()
     try: yield db
     finally: db.close()
-def token(user:User): return jwt.encode({"sub":str(user.id),"role":user.role,"branch_id":user.branch_id,"exp":datetime.now(timezone.utc)+timedelta(hours=8)},SECRET,algorithm="HS256")
+def token(user:User): return jwt.encode({"sub":str(user.id),"role":user.role,"branch_id":user.branch_id,"cloud_token":cloud_admin_tokens.get(user.id,"") if user.role=="admin" else "","exp":datetime.now(timezone.utc)+timedelta(hours=8)},SECRET,algorithm="HS256")
 def current_user(c:HTTPAuthorizationCredentials=Depends(bearer),db:Session=Depends(get_db)):
-    try: uid=int(jwt.decode(c.credentials,SECRET,algorithms=["HS256"])["sub"])
+    try:
+        claims=jwt.decode(c.credentials,SECRET,algorithms=["HS256"]);uid=int(claims["sub"])
     except (JWTError,KeyError,ValueError): raise HTTPException(status_code=401,detail="Invalid or expired session")
     user=db.get(User,uid)
     if not user or not user.active: raise HTTPException(status_code=401,detail="Account is unavailable")
+    if user.role=="admin" and claims.get("cloud_token"):cloud_admin_tokens[user.id]=str(claims["cloud_token"])
     return user
 def admin(user:User=Depends(current_user)):
     if user.role!="admin": raise HTTPException(status_code=403,detail="Administrator access required")
@@ -257,26 +288,40 @@ def device_identity():
 def device_headers(device:dict,api_key:str=""):
     return {"X-Sync-Key":api_key,"X-Device-Credential":device.get("device_credential",""),"X-Device-Id":device["device_id"],"X-Device-Name":device["device_name"],"X-Architecture":device["architecture"],"X-App-Version":APP_VERSION,"User-Agent":f"BidzyInventory/{APP_VERSION}"}
 
-def fetch_cloud_account(login:str):
+def register_login_device():
     cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");api_key=os.getenv("SYNC_API_KEY","")
     if not cloud_url or not (api_key or os.getenv("DEVICE_CREDENTIAL")):return None
     device=device_identity();headers=device_headers(device,api_key)
     registration=urllib.request.Request(f"{cloud_url}/api/device/register",data=json.dumps({**device,"branch":""}).encode(),headers={**headers,"Content-Type":"application/json"},method="POST")
-    with urllib.request.urlopen(registration,timeout=12) as response:status_result=json.loads(response.read().decode())
+    try:
+        with urllib.request.urlopen(registration,timeout=12) as response:status_result=json.loads(response.read().decode())
+    except (urllib.error.URLError,TimeoutError,ValueError,OSError) as exc:
+        raise cloud_login_error(exc) from exc
     os.environ["DEVICE_APPROVAL_STATUS"]=str(status_result.get("status","unknown"))
-    if status_result.get("status")!="approved":raise HTTPException(status_code=403,detail=f"This laptop is awaiting CEO approval. Activation code: {device.get('activation_code','')}" if status_result.get("status")!="disabled" else "This laptop has been disabled by the CEO")
+    if status_result.get("status")!="approved":raise HTTPException(status_code=403,detail="This laptop has been disabled by the CEO" if status_result.get("status")=="disabled" else f"This laptop is awaiting CEO approval. Activation code: {device.get('activation_code','')}")
+    return cloud_url,headers
+
+
+def fetch_cloud_account(login:str):
+    connection=register_login_device()
+    if not connection:return None
+    cloud_url,headers=connection
     request_data=urllib.request.Request(f"{cloud_url}/api/sync/account?login={urllib.parse.quote(login)}",headers=headers)
     with urllib.request.urlopen(request_data,timeout=12) as response:return json.loads(response.read().decode()).get("account")
 
+
 def authenticate_cloud_owner(login:str,password:str):
-    cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");api_key=os.getenv("SYNC_API_KEY","")
-    if not cloud_url or not (api_key or os.getenv("DEVICE_CREDENTIAL")):return None
-    device=device_identity();headers=device_headers(device,api_key)
-    registration=urllib.request.Request(f"{cloud_url}/api/device/register",data=json.dumps({**device,"branch":""}).encode(),headers={**headers,"Content-Type":"application/json"},method="POST")
-    with urllib.request.urlopen(registration,timeout=12) as response:status_result=json.loads(response.read().decode())
-    if status_result.get("status")!="approved":raise HTTPException(status_code=403,detail="This laptop is awaiting CEO approval")
+    connection=register_login_device()
+    if not connection:return None
+    cloud_url,headers=connection
     request_data=urllib.request.Request(f"{cloud_url}/api/sync/owner/authenticate",data=json.dumps({"login":login,"password":password}).encode(),headers={**headers,"Content-Type":"application/json"},method="POST")
-    with urllib.request.urlopen(request_data,timeout=12) as response:return json.loads(response.read().decode()).get("account")
+    try:
+        with urllib.request.urlopen(request_data,timeout=12) as response:return json.loads(response.read().decode()).get("account")
+    except urllib.error.HTTPError as exc:
+        if exc.code==409:
+            raise HTTPException(status_code=409,detail="The cloud administrator account has not been set up. The administrator must configure it before signing in on a new computer.") from exc
+        raise
+
 
 def change_cloud_owner_password(login:str,name:str,current_password:str,password_hash:str):
     cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");api_key=os.getenv("SYNC_API_KEY","")
@@ -289,6 +334,19 @@ def change_cloud_owner_password(login:str,name:str,current_password:str,password
         try:detail=json.loads(exc.read().decode()).get("detail","Cloud password update was rejected")
         except Exception:detail="Cloud password update was rejected"
         raise HTTPException(status_code=exc.code,detail=detail) from exc
+
+def cloud_login_error(exc:Exception):
+    if isinstance(exc,urllib.error.HTTPError):
+        if exc.code==403:
+            try:detail=json.loads(exc.read().decode()).get("detail")
+            except (ValueError,OSError):detail=None
+            return HTTPException(status_code=403,detail=detail or "This laptop is not approved for cloud access. Contact the CEO.")
+        if exc.code==404:
+            return HTTPException(status_code=409,detail="This account is not available for this laptop's branch yet. Ask the administrator to synchronize the staff account and check this laptop's branch assignment.")
+        if exc.code==401:
+            return HTTPException(status_code=503,detail="This laptop's cloud connection credentials were rejected. Contact the administrator to check device registration.")
+    return HTTPException(status_code=503,detail="Cannot reach the cloud account service. Check this computer's internet connection and try again. First sign-in on a new computer requires an internet connection.")
+
 
 def normalize_login(value:str):
     value=value.strip().lower()
@@ -308,7 +366,7 @@ class BranchIn(BaseModel): name:str=Field(min_length=2,max_length=120); address:
 class UserIn(BaseModel): name:str; phone:str; temporary_password:str=Field(min_length=8); role:Literal["manager","sales"]="sales"; branch_id:int
 class PasswordIn(BaseModel): current_password:str; new_password:str=Field(min_length=8)
 class ProductIn(BaseModel): name:str; sku:str; category:str; branch_id:int|None=None; stock:int=Field(ge=0); reorder_level:int=Field(ge=0,default=5); cost_price:Decimal|None=None; selling_price:Decimal|None=None
-class ProductPriceIn(BaseModel): cost_price:Decimal=Field(ge=0); selling_price:Decimal=Field(gt=0)
+class ProductPriceIn(BaseModel): cost_price:Decimal|None=Field(default=None,ge=0); selling_price:Decimal=Field(gt=0)
 class SaleLine(BaseModel): product_id:int; quantity:int=Field(gt=0)
 class SaleIn(BaseModel): customer_id:int|None=None; discount:Decimal=Field(ge=0,default=0); payment_method:Literal["cash","transfer","card"]="cash"; items:list[SaleLine]=Field(min_length=1)
 class AdjustmentIn(BaseModel): product_id:int; quantity_change:int; reason:Literal["received","damaged","returned","correction"]; note:str=""
@@ -322,17 +380,25 @@ def health(): return {"status":"ok","service":"Bidzy"}
 @app.post("/api/auth/login")
 def login(data:LoginIn,db:Session=Depends(get_db)):
     login_value=normalize_login(data.email)
-    user=db.scalar(select(User).where(User.email==login_value))
-    if not user or not pwd.verify(data.password,user.password_hash):
+    cloud_error=None
+    user=db.scalar(select(User).where(func.lower(User.email)==login_value))
+    if not user or user.role=="admin" or not pwd.verify(data.password,user.password_hash):
         try:
             owner=authenticate_cloud_owner(login_value,data.password)
             if owner:
                 user=user if user and user.role=="admin" else db.scalar(select(User).where(User.role=="admin"))
+                if not user:
+                    user=User(name=str(owner.get("name","Company Owner")),email=login_value,password_hash=pwd.hash(data.password),role="admin",must_change_password=False);db.add(user)
                 if user:
                     user.name=str(owner.get("name",user.name));user.email=login_value;user.password_hash=pwd.hash(data.password);user.active=True;user.deleted_at=None;user.must_change_password=False;db.commit();db.refresh(user)
+                    if owner.get("cloud_token"):cloud_admin_tokens[user.id]=str(owner["cloud_token"])
         except HTTPException as exc:
             if exc.status_code==403:raise
-        except (urllib.error.HTTPError,urllib.error.URLError,TimeoutError,ValueError):pass
+            cloud_error=exc
+        except urllib.error.HTTPError as exc:
+            if exc.code!=401:cloud_error=cloud_login_error(exc)
+        except (urllib.error.URLError,TimeoutError,ValueError,OSError) as exc:
+            cloud_error=cloud_login_error(exc)
     if not user or user.role!="admin":
         try:
             remote=fetch_cloud_account(login_value)
@@ -344,9 +410,14 @@ def login(data:LoginIn,db:Session=Depends(get_db)):
                 if not pwd.verify(data.password,user.password_hash):raise HTTPException(status_code=401,detail="Invalid phone number, email or password")
         except HTTPException:raise
         except urllib.error.HTTPError as exc:
-            if exc.code==403:raise HTTPException(status_code=403,detail="This laptop is awaiting CEO approval") from exc
-        except (urllib.error.URLError,TimeoutError,ValueError):pass
-    if not user or not pwd.verify(data.password,user.password_hash): raise HTTPException(status_code=401,detail="Invalid phone number, email or password")
+            error=cloud_login_error(exc)
+            if exc.code==403:raise error from exc
+            if cloud_error is None or exc.code!=404:cloud_error=error
+        except (urllib.error.URLError,TimeoutError,ValueError,OSError) as exc:
+            cloud_error=cloud_login_error(exc)
+    if not user or not pwd.verify(data.password,user.password_hash):
+        if cloud_error:raise cloud_error
+        raise HTTPException(status_code=401,detail="Invalid phone number, email or password")
     if not user.active or user.deleted_at is not None:raise HTTPException(status_code=403,detail="This staff account has been deactivated")
     audit(db,user.id,"login","Signed in");db.commit()
     branch=db.get(Branch,user.branch_id) if user.branch_id else None
@@ -444,25 +515,32 @@ def list_products(q:str="",branch_id:int|None=None,db:Session=Depends(get_db),us
     return [{"id":p.id,"name":p.name,"sku":p.sku,"category":p.category,"branch_id":p.branch_id,"branch_name":branches.get(p.branch_id,"Unassigned"),"stock":p.stock,"reorder_level":p.reorder_level,"cost_price":p.cost_price,"selling_price":p.selling_price,"unit_value":p.selling_price,"total_value":p.selling_price*p.stock,"active":p.active} for p in rows]
 @app.post("/api/products",status_code=201)
 def create_product(data:ProductIn,owner:User=Depends(manager_or_admin),db:Session=Depends(get_db)):
-    if db.scalar(select(Product).where(Product.sku==data.sku.upper())): raise HTTPException(status_code=409,detail="SKU already exists")
+    if db.scalar(select(Product).where(Product.sku==data.sku.upper(),Product.branch_id==(owner.branch_id if owner.role=="manager" else data.branch_id))): raise HTTPException(status_code=409,detail="SKU already exists")
     values=data.model_dump();values["sku"]=data.sku.upper();values["branch_id"]=owner.branch_id if owner.role=="manager" else data.branch_id
-    if owner.role=="manager": values["cost_price"]=Decimal("0");values["selling_price"]=Decimal("0")
-    elif values["cost_price"] is None or values["selling_price"] is None or values["selling_price"]<=0: raise HTTPException(status_code=422,detail="CEO must enter a valid selling price")
+    if owner.role=="manager":
+        if values["cost_price"] is not None:raise HTTPException(status_code=403,detail="Only the CEO can set purchase cost")
+        values["cost_price"]=Decimal("0")
+    if values["selling_price"] is None or values["selling_price"]<=0 or (owner.role=="admin" and values["cost_price"] is None): raise HTTPException(status_code=422,detail="CEO must enter a valid selling price")
     if not values["branch_id"] or not db.get(Branch,values["branch_id"]): raise HTTPException(status_code=400,detail="Select a valid branch")
     product=Product(**values);db.add(product);db.flush();branch=db.get(Branch,product.branch_id);queue_sync(db,"product.created",str(product.id),product.branch_id,owner.id,{"product_id":product.id,"name":product.name,"sku":product.sku,"category":product.category,"branch":branch.name if branch else "Unassigned","stock":product.stock,"reorder_level":product.reorder_level,"cost_price":product.cost_price,"selling_price":product.selling_price,"created_by":owner.name});audit(db,owner.id,"product_created",product.sku);db.commit();db.refresh(product)
     return {"id":product.id,"name":product.name,"sku":product.sku,"category":product.category,"branch_id":product.branch_id,"stock":product.stock,"reorder_level":product.reorder_level,"cost_price":product.cost_price,"selling_price":product.selling_price}
 @app.patch("/api/products/{product_id}/price")
-def price_product(product_id:int,data:ProductPriceIn,owner:User=Depends(admin),db:Session=Depends(get_db)):
+def price_product(product_id:int,data:ProductPriceIn,owner:User=Depends(manager_or_admin),db:Session=Depends(get_db)):
     product=db.get(Product,product_id)
     if not product or not product.active: raise HTTPException(status_code=404,detail="Product not found")
-    product.cost_price=data.cost_price;product.selling_price=data.selling_price;branch=db.get(Branch,product.branch_id) if product.branch_id else None
-    queue_sync(db,"product.created",str(product.id),product.branch_id,owner.id,{"product_id":product.id,"name":product.name,"sku":product.sku,"category":product.category,"branch":branch.name if branch else "Unassigned","stock":product.stock,"reorder_level":product.reorder_level,"cost_price":product.cost_price,"selling_price":product.selling_price,"created_by":owner.name})
+    if owner.role=="manager" and product.branch_id!=owner.branch_id:raise HTTPException(status_code=403,detail="You can price products only in your branch")
+    if owner.role=="manager" and data.cost_price is not None:raise HTTPException(status_code=403,detail="Only the CEO can set purchase cost")
+    if data.cost_price is not None:product.cost_price=data.cost_price
+    product.selling_price=data.selling_price;branch=db.get(Branch,product.branch_id)
+    payload={"sku":product.sku,"branch":branch.name,"selling_price":product.selling_price}
+    if data.cost_price is not None:payload["cost_price"]=product.cost_price
+    queue_sync(db,"product.priced",str(product.id),product.branch_id,owner.id,payload)
     audit(db,owner.id,"product_price_set",f"{product.sku}: {product.selling_price}");db.commit();return {"ok":True}
 @app.put("/api/products/{product_id}")
 def update_product(product_id:int,data:ProductIn,owner:User=Depends(admin),db:Session=Depends(get_db)):
     product=db.get(Product,product_id)
     if not product or (owner.role=="manager" and product.branch_id!=owner.branch_id): raise HTTPException(status_code=404,detail="Product not found")
-    duplicate=db.scalar(select(Product).where(Product.sku==data.sku.upper(),Product.id!=product_id))
+    duplicate=db.scalar(select(Product).where(Product.sku==data.sku.upper(),Product.branch_id==data.branch_id,Product.id!=product_id))
     if duplicate: raise HTTPException(status_code=409,detail="SKU already exists")
     for key,value in data.model_dump().items():
         if key=="branch_id" and owner.role=="manager": continue
@@ -584,6 +662,26 @@ def sync_status(user:User=Depends(current_user),db:Session=Depends(get_db)):
     rows=db.scalars(stmt).all();pending=[row for row in rows if row.status!="synced"]
     last_synced=max((row.synced_at for row in rows if row.synced_at),default=None)
     return {"configured":bool(os.getenv("CLOUD_SYNC_URL") and (os.getenv("DEVICE_CREDENTIAL") or os.getenv("SYNC_API_KEY"))),"device_id":os.getenv("DEVICE_ID","LOCAL-DEVICE"),"activation_code":os.getenv("DEVICE_ACTIVATION_CODE",""),"device_status":os.getenv("DEVICE_APPROVAL_STATUS","unknown"),"pending":len(pending),"failed":sum(1 for row in pending if row.attempts>0),"last_synced":last_synced}
+def apply_business_reset(db:Session,generation:int):
+    control=db.get(SyncControl,1)
+    current=control.generation if control else 0
+    if generation<=current:return False
+    # Keep a recoverable snapshot before removing local operational records.
+    if DATABASE_URL.startswith("sqlite:///"):
+        folder=DATA_DIR/"reset-backups";folder.mkdir(exist_ok=True)
+        source=sqlite3.connect(sqlite_database_path());target=sqlite3.connect(folder/f"before-reset-{generation}-{datetime.now():%Y%m%d-%H%M%S}.db")
+        try:source.backup(target)
+        finally:target.close();source.close()
+    for model in (SaleItem,Sale,StockAdjustment,Debt,Customer,Product,AuditLog,SyncOutbox):
+        db.execute(model.__table__.delete())
+    if not control:control=SyncControl(id=1,generation=generation);db.add(control)
+    else:control.generation=generation
+    db.commit()
+    for instance in list(db.identity_map.values()):
+        if isinstance(instance,(SaleItem,Sale,StockAdjustment,Debt,Customer,Product,AuditLog,SyncOutbox)):db.expunge(instance)
+    return True
+
+
 @app.post("/api/sync/run")
 def run_sync(user:User=Depends(current_user),db:Session=Depends(get_db)):
     cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");api_key=os.getenv("SYNC_API_KEY","")
@@ -606,16 +704,27 @@ def run_sync(user:User=Depends(current_user),db:Session=Depends(get_db)):
         with urllib.request.urlopen(registration,timeout=20) as response: registration_result=json.loads(response.read().decode())
         os.environ["DEVICE_APPROVAL_STATUS"]=str(registration_result.get("status","unknown"))
         if registration_result.get("status")!="approved": raise HTTPException(status_code=403,detail=f"This laptop is awaiting CEO approval. Activation code: {device_details.get('activation_code','')}" if registration_result.get("status")!="disabled" else "This laptop has been disabled by the CEO")
-        sync_headers={**device_headers(device_details,api_key),"Content-Type":"application/json"}
+        if not branch_name:
+            branch_name=str(registration_result.get("branch",""))
+            branch=db.scalar(select(Branch).where(Branch.name==branch_name))
+            if branch_name and not branch:
+                branch=Branch(name=branch_name,address="");db.add(branch);db.flush()
+        generation=int(registration_result.get("generation",0))
+        if apply_business_reset(db,generation):rows=[]
+        sync_headers={**device_headers(device_details,api_key),"Content-Type":"application/json","X-Owner-Token":cloud_admin_tokens.get(user.id,"")}
         if rows:
             events=[{"id":row.id,"type":row.event_type,"entity_id":row.entity_id,"branch_id":row.branch_id,"device_id":device_id,"created_at":row.created_at.isoformat(),"payload":json.loads(row.payload)} for row in rows]
-            request_data=urllib.request.Request(f"{cloud_url}/api/sync/push",data=json.dumps({"events":events}).encode(),headers=sync_headers,method="POST")
+            request_data=urllib.request.Request(f"{cloud_url}/api/sync/push",data=json.dumps({"events":events,"generation":generation}).encode(),headers=sync_headers,method="POST")
             with urllib.request.urlopen(request_data,timeout=20) as response: result=json.loads(response.read().decode())
             accepted=set(result.get("accepted",[]))
         products=[];cloud_accounts=[]
-        if branch_name:
+        if user.role=="admin" and cloud_admin_tokens.get(user.id):
+            product_request=urllib.request.Request(f"{cloud_url}/api/ceo/inventory",headers=sync_headers)
+            with urllib.request.urlopen(product_request,timeout=20) as response:products=json.loads(response.read().decode()).get("products",[])
+        elif branch_name:
             product_request=urllib.request.Request(f"{cloud_url}/api/sync/products?branch={urllib.parse.quote(branch_name)}",headers=sync_headers)
             with urllib.request.urlopen(product_request,timeout=20) as response: products=json.loads(response.read().decode()).get("products",[])
+        if branch_name:
             account_request=urllib.request.Request(f"{cloud_url}/api/sync/accounts",headers=sync_headers)
             with urllib.request.urlopen(account_request,timeout=20) as response: cloud_accounts=json.loads(response.read().decode()).get("accounts",[])
     except HTTPException: raise
@@ -633,14 +742,17 @@ def run_sync(user:User=Depends(current_user),db:Session=Depends(get_db)):
         if row.id in accepted: row.status="synced";row.synced_at=now;row.last_error=""
         else: row.last_error="Cloud did not acknowledge this event"
     pulled=0
+    for remote in products:
+        remote_branch=str(remote.get("branch",branch_name))
+        target=db.scalar(select(Branch).where(Branch.name==remote_branch))
+        if not target:target=Branch(name=remote_branch,address="");db.add(target);db.flush()
+        product=db.scalar(select(Product).where(Product.sku==str(remote.get("sku","")),Product.branch_id==target.id))
+        if not product:
+            product=Product(name=str(remote.get("name","")),sku=str(remote.get("sku","")),category=str(remote.get("category","Uncategorized")),branch_id=target.id,stock=0,reorder_level=0,cost_price=0,selling_price=0,active=True);db.add(product);pulled+=1
+        product.name=str(remote.get("name",product.name));product.category=str(remote.get("category",product.category));product.reorder_level=max(0,int(remote.get("reorder_level",0)));product.cost_price=Decimal(str(remote.get("cost_price",0)));product.selling_price=Decimal(str(remote.get("selling_price",0)))
+        pending=db.scalar(select(SyncOutbox.id).where(SyncOutbox.status!="synced",SyncOutbox.branch_id==target.id).limit(1))
+        if not pending:product.stock=max(0,int(remote.get("stock",0)))
     if branch_name and branch:
-        for remote in products:
-            product=db.scalar(select(Product).where(Product.sku==str(remote.get("sku",""))))
-            if not product:
-                product=Product(name=str(remote.get("name","")),sku=str(remote.get("sku","")),category=str(remote.get("category","Uncategorized")),branch_id=branch.id,stock=max(0,int(remote.get("stock",0))),reorder_level=max(0,int(remote.get("reorder_level",0))),cost_price=Decimal(str(remote.get("cost_price",0))),selling_price=Decimal(str(remote.get("selling_price",0))),active=True)
-                db.add(product);pulled+=1
-            elif product.branch_id==branch.id:
-                product.name=str(remote.get("name",product.name));product.category=str(remote.get("category",product.category));product.reorder_level=max(0,int(remote.get("reorder_level",product.reorder_level)));product.cost_price=Decimal(str(remote.get("cost_price",product.cost_price)));product.selling_price=Decimal(str(remote.get("selling_price",product.selling_price)))
         for remote in cloud_accounts:
             login_value=str(remote.get("login",""));staff=db.scalar(select(User).where(User.email==login_value))
             if not staff:staff=User(name=str(remote.get("name","Staff member")),email=login_value,password_hash=str(remote.get("password_hash","")),role=str(remote.get("role","sales")),branch_id=branch.id);db.add(staff)
@@ -648,35 +760,37 @@ def run_sync(user:User=Depends(current_user),db:Session=Depends(get_db)):
     db.commit();remaining=db.scalar(select(func.count(SyncOutbox.id)).where(SyncOutbox.status!="synced")) or 0
     return {"ok":True,"synced":len(accepted),"products_received":pulled,"accounts_received":len(cloud_accounts),"pending":remaining}
 
-def cloud_ceo_request(path:str):
+def cloud_ceo_request(path:str,owner:User|None=None):
     cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");ceo_key=os.getenv("CEO_API_KEY","")
-    if not cloud_url or not ceo_key: raise HTTPException(status_code=400,detail="CEO cloud reporting is not configured on this laptop")
-    request_data=urllib.request.Request(f"{cloud_url}{path}",headers={"X-CEO-Key":ceo_key,"User-Agent":"BidzyInventory/2.0"})
+    owner_token=cloud_admin_tokens.get(owner.id,"") if owner else ""
+    if not cloud_url or not (ceo_key or owner_token): raise HTTPException(status_code=400,detail="Sign out and sign in online with the CEO account to load cloud inventory")
+    request_data=urllib.request.Request(f"{cloud_url}{path}",headers={**device_headers(device_identity()),"X-CEO-Key":ceo_key,"X-Owner-Token":owner_token})
     try:
         with urllib.request.urlopen(request_data,timeout=20) as response: return json.loads(response.read().decode())
     except urllib.error.HTTPError as exc: raise HTTPException(status_code=502,detail="Cloud reporting credentials were rejected") from exc
     except (urllib.error.URLError,TimeoutError,ValueError) as exc: raise HTTPException(status_code=503,detail="Cloud reporting is temporarily unavailable") from exc
 
-def cloud_ceo_write(path:str,payload:dict):
+def cloud_ceo_write(path:str,payload:dict,owner:User):
     cloud_url=os.getenv("CLOUD_SYNC_URL","").rstrip("/");ceo_key=os.getenv("CEO_API_KEY","")
-    if not cloud_url or not ceo_key: raise HTTPException(status_code=400,detail="CEO cloud reporting is not configured on this laptop")
-    request_data=urllib.request.Request(f"{cloud_url}{path}",data=json.dumps(payload).encode(),headers={"Content-Type":"application/json","X-CEO-Key":ceo_key,"User-Agent":f"BidzyInventory/{APP_VERSION}"},method="PATCH")
+    owner_token=cloud_admin_tokens.get(owner.id,"")
+    if not cloud_url or not (ceo_key or owner_token):raise HTTPException(status_code=400,detail="Sign in online with the CEO account to manage cloud devices")
+    request_data=urllib.request.Request(f"{cloud_url}{path}",data=json.dumps(payload).encode(),headers={**device_headers(device_identity()),"Content-Type":"application/json","X-CEO-Key":ceo_key,"X-Owner-Token":owner_token,"User-Agent":f"BidzyInventory/{APP_VERSION}"},method="PATCH")
     try:
         with urllib.request.urlopen(request_data,timeout=20) as response:return json.loads(response.read().decode())
     except urllib.error.HTTPError as exc: raise HTTPException(status_code=exc.code,detail="Cloud device update was rejected") from exc
     except (urllib.error.URLError,TimeoutError,ValueError) as exc: raise HTTPException(status_code=503,detail="Cloud device management is temporarily unavailable") from exc
 
 @app.get("/api/cloud/overview")
-def cloud_overview(start_date:str,end_date:str,_:User=Depends(admin)):
+def cloud_overview(start_date:str,end_date:str,owner:User=Depends(admin)):
     query=f"start={urllib.parse.quote(start_date)}&end={urllib.parse.quote(end_date)}"
-    return {"summary":cloud_ceo_request(f"/api/ceo/summary?{query}"),"sales":cloud_ceo_request(f"/api/ceo/sales?{query}").get("sales",[]),"inventory":cloud_ceo_request("/api/ceo/inventory").get("products",[]),"devices":cloud_ceo_request("/api/ceo/devices").get("devices",[])}
+    return {"summary":cloud_ceo_request(f"/api/ceo/summary?{query}",owner),"sales":cloud_ceo_request(f"/api/ceo/sales?{query}",owner).get("sales",[]),"inventory":cloud_ceo_request("/api/ceo/inventory",owner).get("products",[]),"devices":cloud_ceo_request("/api/ceo/devices",owner).get("devices",[])}
 @app.get("/api/cloud/devices")
-def cloud_devices(_:User=Depends(admin)): return cloud_ceo_request("/api/ceo/devices")
+def cloud_devices(owner:User=Depends(admin)): return cloud_ceo_request("/api/ceo/devices",owner)
 @app.get("/api/cloud/inventory")
-def cloud_inventory(_:User=Depends(admin)): return cloud_ceo_request("/api/ceo/inventory")
+def cloud_inventory(owner:User=Depends(admin)): return cloud_ceo_request("/api/ceo/inventory",owner)
 @app.patch("/api/cloud/devices/{device_id}")
 def cloud_device_status(device_id:str,data:DeviceStatusIn,owner:User=Depends(admin),db:Session=Depends(get_db)):
-    result=cloud_ceo_write(f"/api/ceo/devices/{urllib.parse.quote(device_id,safe='')}",data.model_dump());audit(db,owner.id,"device_status_changed",f"{device_id}: {data.status}");db.commit();return result
+    result=cloud_ceo_write(f"/api/ceo/devices/{urllib.parse.quote(device_id,safe='')}",data.model_dump(),owner);audit(db,owner.id,"device_status_changed",f"{device_id}: {data.status}");db.commit();return result
 
 def version_tuple(value:str): return tuple(int(part) if part.isdigit() else 0 for part in value.split(".")[:4])
 @app.get("/api/update/status")

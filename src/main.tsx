@@ -326,7 +326,7 @@ function App() {
         ) : (
           <Module page={page} />
         )}
-        <footer>Secured by Zenix Technological Labs</footer>
+        <footer>Secured by Zenix Swiftmint Technologies Limited</footer>
       </main>
       {mobile && <div className="scrim" onClick={() => setMobile(false)} />}
     </div>
@@ -921,7 +921,7 @@ function Inventory({
                 <th>Unit value</th>
                 <th>Total value</th>
                 <th>Margin</th>
-                {canDelete && <th>Action</th>}
+                {canAdd && <th>Action</th>}
               </tr>
             </thead>
             <tbody>
@@ -959,15 +959,15 @@ function Inventory({
                         100,
                     )+"%" : "—"}
                   </td>
-                  {canDelete && (
+                  {canAdd && (
                     <td>
                       <button className="link" onClick={() => setPricing(p)}>Set price</button>
-                      <button
+                      {canDelete && <button
                         className="delete-action"
                         onClick={() => removeProduct(p)}
                       >
                         Delete
-                      </button>
+                      </button>}
                     </td>
                   )}
                 </tr>
@@ -1020,7 +1020,7 @@ function Inventory({
           }}
         />
       )}
-      {pricing && <PriceModal token={token} product={pricing} close={() => setPricing(null)} saved={() => {setPricing(null);load();}} />}
+      {pricing && <PriceModal token={token} user={user} product={pricing} close={() => setPricing(null)} saved={() => {setPricing(null);load();}} />}
     </div>
   );
 }
@@ -1055,7 +1055,7 @@ function ProductModal({
           stock: Number(f.get("stock")),
           reorder_level: Number(f.get("reorder")),
           cost_price: user.role === "admin" ? Number(f.get("cost")) : null,
-          selling_price: user.role === "admin" ? Number(f.get("price")) : null,
+          selling_price: Number(f.get("price")),
         }),
       });
       saved();
@@ -1128,7 +1128,7 @@ function ProductModal({
             Cost price
             <input name="cost" type="number" min="1" required />
           </label>}
-          {user.role === "admin" && <label>
+          {<label>
             Selling price
             <input name="price" type="number" min="1" required />
           </label>}
@@ -1144,10 +1144,10 @@ function ProductModal({
   );
 }
 
-function PriceModal({token,product,close,saved}:{token:string;product:Product;close:()=>void;saved:()=>void}) {
+function PriceModal({token,user,product,close,saved}:{token:string;user:User;product:Product;close:()=>void;saved:()=>void}) {
   const [error,setError]=useState("");
-  async function submit(e:FormEvent<HTMLFormElement>){e.preventDefault();const f=new FormData(e.currentTarget);try{await request(`/api/products/${product.id}/price`,token,{method:"PATCH",body:JSON.stringify({cost_price:Number(f.get("cost")),selling_price:Number(f.get("price"))})});saved()}catch(e){setError((e as Error).message)}}
-  return <div className="modal-back"><form className="modal" onSubmit={submit}><button type="button" className="modal-x" onClick={close}><X /></button><small>CEO PRICING CONTROL</small><h2>Set price for {product.name}</h2>{error&&<div className="form-error">{error}</div>}<div className="form-grid"><label>Cost price<input name="cost" type="number" min="0" step="0.01" defaultValue={product.cost_price} required /></label><label>Selling price<input name="price" type="number" min="0.01" step="0.01" defaultValue={product.selling_price||""} required /></label></div><div className="modal-actions"><button type="button" onClick={close}>Cancel</button><button>Save price</button></div></form></div>
+  async function submit(e:FormEvent<HTMLFormElement>){e.preventDefault();const f=new FormData(e.currentTarget);try{await request(`/api/products/${product.id}/price`,token,{method:"PATCH",body:JSON.stringify({...(user.role==="admin"?{cost_price:Number(f.get("cost"))}:{}),selling_price:Number(f.get("price"))})});saved()}catch(e){setError((e as Error).message)}}
+  return <div className="modal-back"><form className="modal" onSubmit={submit}><button type="button" className="modal-x" onClick={close}><X /></button><small>SELLING PRICE</small><h2>Set price for {product.name}</h2>{error&&<div className="form-error">{error}</div>}<div className="form-grid">{user.role==="admin"&&<label>Cost price<input name="cost" type="number" min="0" step="0.01" defaultValue={product.cost_price} required /></label>}<label>Selling price<input name="price" type="number" min="0.01" step="0.01" defaultValue={product.selling_price||""} required /></label></div><div className="modal-actions"><button type="button" onClick={close}>Cancel</button><button>Save price</button></div></form></div>
 }
 
 function Debts({token,user}:{token:string;user:User}) {

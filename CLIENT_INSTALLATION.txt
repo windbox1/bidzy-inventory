@@ -12,12 +12,19 @@ The app makes a local backup every 24 hours and keeps the latest 14 copies in:
 %LOCALAPPDATA%\BidzyInventory\automatic-backups
 Only the CEO can use manual Backup and Restore controls inside the application.
 
-1. Extract the ZIP file to a permanent folder.
-2. Double-click BidzyInventory.exe.
-3. Windows may show a protection notice because the application is not yet code-signed. Select More info, then Run anyway only when the file came directly from the authorized developer.
-4. On first launch, save the temporary administrator login displayed by the application.
-5. Each branch laptop must be configured with its Cloudflare URL, unique device name, exact branch name, and shared branch synchronization key.
-6. Completely close and reopen Bidzy Inventory after configuration.
+FIRST SIGN-IN ON A NEW COMPUTER
+1. Install the current release and open Bidzy Inventory.
+2. Connect the computer to the internet and enter the organization-issued login.
+3. The first sign-in attempt registers the computer. If approval is pending,
+   give the activation code shown on the sign-in screen to the CEO.
+4. In the CEO website, approve the matching computer and assign its branch.
+5. Try signing in again with the same login. The CEO account must be configured
+   in the cloud; staff accounts must have synchronized from the issuing computer.
+6. After a successful sign-in, the account is saved locally for offline access.
+
+If the website accepts the administrator login but the desktop app does not,
+check device approval and cloud connection messages in desktop version 2.5.6
+or later. Website access and desktop device approval are separate checks.
 
 Branch names used by the system:
 - Obanikoro
@@ -34,3 +41,19 @@ Important:
 - Keep regular .bidzybackup files on a separate drive.
 - Never give the CEO cloud key to branch staff.
 - Do not run two independent sales laptops against the same branch inventory unless both remain online; designate one primary POS laptop per branch for dependable offline stock control.
+
+VERSION 2.5.7 - SHARED STOCK AND FRESH START
+Install version 2.5.7 or later on EVERY laptop. Keep the existing installation
+and Windows user account so its device approval and staff logins are retained.
+Sign in online; synchronization runs shortly after sign-in and every 20 seconds.
+The first synchronization after the company reset clears old products, stock,
+sales, customers, debts, audit history and pending uploads on this computer.
+It saves a local snapshot in %LOCALAPPDATA%\BidzyInventory\reset-backups.
+Old application versions cannot upload pre-reset business records.
+The CEO can view inventory across all branches and manage devices using their
+normal CEO login; a manually installed CEO reporting key is no longer required.
+Branch managers can create products and set selling prices in their own branch.
+Only the CEO can set purchase cost; the CEO can correct either price.
+The same SKU can be used in different branches with independent stock balances.
+All laptops must be online to receive current cloud stock; offline changes are
+shared when synchronization completes. Simultaneous offline sales can oversell.

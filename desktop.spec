@@ -1,5 +1,7 @@
 from PyInstaller.utils.hooks import collect_all
-datas=[('dist','dist')]
+from pathlib import Path
+# Never embed a previously built Windows executable inside another executable.
+datas=[(str(item),f'dist/{item.name}' if item.is_dir() else 'dist') for item in Path('dist').iterdir() if item.suffix.lower()!='.exe']
 hiddenimports=[]
 for package in ('uvicorn','webview','fastapi','sqlalchemy'):
     package_datas,binaries,imports=collect_all(package);datas+=package_datas;hiddenimports+=imports

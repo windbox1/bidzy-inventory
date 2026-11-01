@@ -1,5 +1,5 @@
 #define MyAppName "Bidzy Inventory"
-#define MyAppVersion "2.5.5"
+#define MyAppVersion "2.5.7"
 #define MyAppPublisher "Bidzy Computers Limited"
 #define MyAppExeName "BidzyInventory.exe"
 

@@ -116,3 +116,6 @@ CREATE INDEX IF NOT EXISTS idx_cloud_stock_branch_sku ON cloud_stock_movements(b
 CREATE INDEX IF NOT EXISTS idx_device_registry_status ON device_registry(status,last_seen);
 CREATE INDEX IF NOT EXISTS idx_cloud_users_branch_active ON cloud_users(branch_name,active);
 CREATE INDEX IF NOT EXISTS idx_cloud_debts_branch_status ON cloud_debts(branch_name,paid_at,debt_date);
+
+CREATE TABLE IF NOT EXISTS sync_control (id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL DEFAULT 0);
+INSERT OR IGNORE INTO sync_control(id,generation) VALUES(1,0);

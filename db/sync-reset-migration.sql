@@ -1,0 +1,2 @@
+CREATE TABLE IF NOT EXISTS sync_control (id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL DEFAULT 0);
+INSERT OR IGNORE INTO sync_control(id,generation) VALUES(1,0);
