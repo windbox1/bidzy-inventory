@@ -176,6 +176,7 @@ function App() {
             "Inventory",
             "Customers",
             "Debts",
+            "Reports",
             "Stock Adjustments",
             "My Profile",
           ]
@@ -185,6 +186,7 @@ function App() {
             "Inventory",
             "Customers",
             "Debts",
+            "Stock Adjustments",
             "My Profile",
           ];
   const logout = () => {
@@ -316,7 +318,7 @@ function App() {
         ) : page === "Stock Adjustments" ? (
           <Adjustments token={token} user={user} />
         ) : page === "Reports" ? (
-          <Reports token={token} />
+          <Reports token={token} user={user} />
         ) : page === "Backup & Recovery" ? (
           <BackupRecovery token={token} />
         ) : page === "My Profile" ? (
@@ -1753,6 +1755,7 @@ function POS({ token, user }: { token: string; user: User }) {
     [query, setQuery] = useState(""),
     [discount, setDiscount] = useState(0),
     [customerId, setCustomerId] = useState(""),
+    [customerNameInput, setCustomerNameInput] = useState(""),
     [payment, setPayment] = useState("cash"),
     [receipt, setReceipt] = useState<any | null>(null),
     [error, setError] = useState("");
@@ -1773,6 +1776,7 @@ function POS({ token, user }: { token: string; user: User }) {
     total = Math.max(0, subtotal - discount);
   const customerName =
     customers.find((c) => String(c.id) === customerId)?.name ||
+    customerNameInput.trim() ||
     "Walk-in customer";
   async function complete() {
     setError("");
@@ -1781,6 +1785,7 @@ function POS({ token, user }: { token: string; user: User }) {
         method: "POST",
         body: JSON.stringify({
           customer_id: customerId ? Number(customerId) : null,
+          customer_name: customerId ? "" : customerNameInput.trim(),
           discount,
           payment_method: payment,
           items: cart.map((x) => ({ product_id: x.id, quantity: x.qty })),
@@ -1827,6 +1832,7 @@ function POS({ token, user }: { token: string; user: User }) {
               setCart([]);
               setDiscount(0);
               setCustomerId("");
+              setCustomerNameInput("");
             }}
           >
             Start new sale
@@ -1889,7 +1895,10 @@ function POS({ token, user }: { token: string; user: User }) {
             Customer
             <select
               value={customerId}
-              onChange={(e) => setCustomerId(e.target.value)}
+              onChange={(e) => {
+                setCustomerId(e.target.value);
+                if (e.target.value) setCustomerNameInput("");
+              }}
             >
               <option value="">Walk-in customer</option>
               {customers.map((c) => (
@@ -1898,6 +1907,19 @@ function POS({ token, user }: { token: string; user: User }) {
                 </option>
               ))}
             </select>
+          </label>
+          <label>
+            Customer name on invoice
+            <input
+              value={customerNameInput}
+              disabled={Boolean(customerId)}
+              maxLength={120}
+              onChange={(e) => {
+                setCustomerNameInput(e.target.value);
+                if (e.target.value) setCustomerId("");
+              }}
+              placeholder="Type customer name or leave as walk-in"
+            />
           </label>
           <label>
             Means of payment
@@ -2181,12 +2203,10 @@ function Adjustments({ token, user }: { token: string; user: User }) {
           <h2>Stock adjustments</h2>
           <p>Record every quantity change with a reason and audit note.</p>
         </div>
-        {user.role === "admin" && (
-          <button onClick={() => setShow(true)}>
-            <Activity />
-            New adjustment
-          </button>
-        )}
+        <button onClick={() => setShow(true)}>
+          <Activity />
+          New adjustment
+        </button>
       </div>
       <section className="panel inventory">
         {error && <div className="form-error">{error}</div>}
@@ -2244,7 +2264,7 @@ function Adjustments({ token, user }: { token: string; user: User }) {
           </p>
         )}
       </section>
-      {user.role === "admin" && show && (
+      {show && (
         <AdjustmentModal
           token={token}
           products={products}
@@ -2365,24 +2385,26 @@ function AdjustmentModal({
   );
 }
 
-function Reports({ token }: { token: string }) {
+function Reports({ token, user }: { token: string; user: User }) {
   const today = new Date().toISOString().slice(0, 10),
     [start, setStart] = useState(today),
     [end, setEnd] = useState(today),
     [report, setReport] = useState<any | null>(null),
     [sales, setSales] = useState<any[]>([]),
     [query, setQuery] = useState(""),
+    [scope, setScope] = useState<"mine" | "branch">("mine"),
     [detail, setDetail] = useState<any | null>(null),
     [error, setError] = useState("");
   async function run() {
     setError("");
     try {
+      const own = user.role === "manager" && scope === "mine";
       const [r, s] = await Promise.all([
         request(
-          `/api/reports/range?start_date=${start}&end_date=${end}`,
+          `/api/reports/range?start_date=${start}&end_date=${end}&own=${own}`,
           token,
         ),
-        request(`/api/sales?start_date=${start}&end_date=${end}`, token),
+        request(`/api/sales?start_date=${start}&end_date=${end}&own=${own}`, token),
       ]);
       setReport(r);
       setSales(s);
@@ -2392,7 +2414,7 @@ function Reports({ token }: { token: string }) {
   }
   useEffect(() => {
     run();
-  }, []);
+  }, [scope]);
   const visibleSales = sales.filter((s) =>
     [
       s.receipt_no,
@@ -2591,6 +2613,24 @@ function Reports({ token }: { token: string }) {
   return (
     <div className="content">
       <section className="panel report-filter">
+        {user.role === "manager" && (
+          <div className="toolbar report-scope">
+            <div>
+              <button
+                className={scope === "mine" ? "selected" : ""}
+                onClick={() => setScope("mine")}
+              >
+                My sales
+              </button>
+              <button
+                className={scope === "branch" ? "selected" : ""}
+                onClick={() => setScope("branch")}
+              >
+                All branch sales
+              </button>
+            </div>
+          </div>
+        )}
         <div>
           <label>
             From

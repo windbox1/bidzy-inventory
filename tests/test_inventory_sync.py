@@ -30,6 +30,58 @@ class InventoryTests(unittest.TestCase):
         branches=db.scalars(a.select(a.Branch).order_by(a.Branch.id)).all()
         return owner,branches
 
+    def staff(self,db,email,name,role,branch_id):
+        a=self.api
+        user=db.scalar(a.select(a.User).where(a.User.email==email))
+        if not user:
+            user=a.User(name=name,email=email,password_hash=a.pwd.hash('test-password'),role=role,branch_id=branch_id,active=True,must_change_password=False)
+            db.add(user);db.flush()
+        else:
+            user.name=name;user.role=role;user.branch_id=branch_id;user.active=True
+        return user
+
+    def test_typed_invoice_customer_name_is_saved_without_losing_sale_history(self):
+        a=self.api
+        with a.SessionLocal() as db:
+            _,branches=self.fixture(db)
+            sales=self.staff(db,'typed-customer-sales@test','Invoice Sales','sales',branches[0].id)
+            product=a.Product(name='USB Cable',sku='USB-CABLE',category='Accessories',branch_id=branches[0].id,stock=4,reorder_level=1,cost_price=500,selling_price=1000)
+            db.add(product);db.commit()
+            result=a.create_sale(a.SaleIn(customer_name='Ada Customer',items=[a.SaleLine(product_id=product.id,quantity=1)]),sales,db)
+            saved=db.get(a.Sale,result['id']);customer=db.get(a.Customer,saved.customer_id)
+            self.assertEqual(customer.name,'Ada Customer')
+            self.assertEqual(saved.total,Decimal('1000'))
+            self.assertEqual(a.list_sales(db=db,user=sales)[0]['customer'],'Ada Customer')
+
+    def test_sales_representative_can_adjust_only_assigned_branch_stock(self):
+        a=self.api
+        with a.SessionLocal() as db:
+            _,branches=self.fixture(db)
+            sales=self.staff(db,'adjustment-sales@test','Adjustment Sales','sales',branches[0].id)
+            own=a.Product(name='Mouse',sku='MOUSE-A',category='Accessories',branch_id=branches[0].id,stock=5,reorder_level=1,cost_price=1000,selling_price=1500)
+            other=a.Product(name='Mouse B',sku='MOUSE-B',category='Accessories',branch_id=branches[1].id,stock=5,reorder_level=1,cost_price=1000,selling_price=1500)
+            db.add_all([own,other]);db.commit()
+            a.adjust(a.AdjustmentIn(product_id=own.id,quantity_change=-1,reason='damaged',note='Test damage'),sales,db)
+            self.assertEqual(own.stock,4)
+            self.assertEqual(len(a.list_adjustments(sales,db)),1)
+            with self.assertRaises(a.HTTPException):a.adjust(a.AdjustmentIn(product_id=other.id,quantity_change=1,reason='received',note='Wrong branch'),sales,db)
+
+    def test_manager_sales_report_can_switch_between_own_and_branch_sales(self):
+        a=self.api
+        with a.SessionLocal() as db:
+            _,branches=self.fixture(db)
+            manager=self.staff(db,'report-manager@test','Report Manager','manager',branches[0].id)
+            sales=self.staff(db,'report-sales@test','Report Sales','sales',branches[0].id)
+            p1=a.Product(name='Keyboard',sku='KEY-A',category='Accessories',branch_id=branches[0].id,stock=4,reorder_level=1,cost_price=1000,selling_price=2000)
+            p2=a.Product(name='Headset',sku='HEAD-A',category='Audio',branch_id=branches[0].id,stock=4,reorder_level=1,cost_price=1000,selling_price=3000)
+            db.add_all([p1,p2]);db.commit()
+            a.create_sale(a.SaleIn(items=[a.SaleLine(product_id=p1.id,quantity=1)]),manager,db)
+            a.create_sale(a.SaleIn(items=[a.SaleLine(product_id=p2.id,quantity=1)]),sales,db)
+            own=a.list_sales(own=True,db=db,user=manager);branch=a.list_sales(own=False,db=db,user=manager)
+            self.assertEqual(len(own),1)
+            self.assertEqual(own[0]['sales_rep'],'Report Manager')
+            self.assertEqual(len(branch),2)
+
     def test_ceo_cloud_identity_survives_app_restart_in_signed_session(self):
         a=self.api
         from fastapi.security import HTTPAuthorizationCredentials

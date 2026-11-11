@@ -57,3 +57,11 @@ Only the CEO can set purchase cost; the CEO can correct either price.
 The same SKU can be used in different branches with independent stock balances.
 All laptops must be online to receive current cloud stock; offline changes are
 shared when synchronization completes. Simultaneous offline sales can oversell.
+
+VERSION 2.5.8 - STAFF SALES AND STOCK ADJUSTMENTS
+This update preserves the existing local database and all historical records.
+Branch managers can open Reports, review their own sales or all branch sales,
+and save the filtered sales report as a PDF. Point of Sale now accepts a typed
+customer name for the invoice when no saved customer is selected. Sales
+representatives can record stock adjustments for products in their assigned
+branch. Every adjustment remains linked to the staff account and audit trail.

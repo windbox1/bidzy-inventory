@@ -33,7 +33,7 @@ DATA_DIR=Path(os.getenv("BIDZY_DATA_DIR",Path(__file__).resolve().parent.parent)
 default_database_url="sqlite:////tmp/bidzy-demo.db" if os.getenv("VERCEL") else f"sqlite:///{(DATA_DIR/'novastock.db').as_posix()}"
 DATABASE_URL=os.getenv("DATABASE_URL",default_database_url).replace("postgres://","postgresql+psycopg://",1)
 SECRET=os.getenv("JWT_SECRET","local-development-secret-change-me")
-APP_VERSION=os.getenv("BIDZY_APP_VERSION","2.5.7")
+APP_VERSION=os.getenv("BIDZY_APP_VERSION","2.5.8")
 UPLOAD_DIR=Path("/tmp/bidzy-uploads") if os.getenv("VERCEL") else DATA_DIR/"uploads"
 UPLOAD_DIR.mkdir(parents=True,exist_ok=True)
 engine=create_engine(DATABASE_URL,connect_args={"check_same_thread":False} if DATABASE_URL.startswith("sqlite") else {},pool_pre_ping=True)
@@ -368,7 +368,7 @@ class PasswordIn(BaseModel): current_password:str; new_password:str=Field(min_le
 class ProductIn(BaseModel): name:str; sku:str; category:str; branch_id:int|None=None; stock:int=Field(ge=0); reorder_level:int=Field(ge=0,default=5); cost_price:Decimal|None=None; selling_price:Decimal|None=None
 class ProductPriceIn(BaseModel): cost_price:Decimal|None=Field(default=None,ge=0); selling_price:Decimal=Field(gt=0)
 class SaleLine(BaseModel): product_id:int; quantity:int=Field(gt=0)
-class SaleIn(BaseModel): customer_id:int|None=None; discount:Decimal=Field(ge=0,default=0); payment_method:Literal["cash","transfer","card"]="cash"; items:list[SaleLine]=Field(min_length=1)
+class SaleIn(BaseModel): customer_id:int|None=None; customer_name:str=Field(default="",max_length=120); discount:Decimal=Field(ge=0,default=0); payment_method:Literal["cash","transfer","card"]="cash"; items:list[SaleLine]=Field(min_length=1)
 class AdjustmentIn(BaseModel): product_id:int; quantity_change:int; reason:Literal["received","damaged","returned","correction"]; note:str=""
 class CustomerIn(BaseModel): name:str=Field(min_length=2); phone:str=""; email:str=""
 class DebtIn(BaseModel): debtor_name:str=Field(min_length=2,max_length=140); phone:str=""; amount:Decimal=Field(gt=0); branch_id:int|None=None; note:str=Field(default="",max_length=255); debt_date:datetime
@@ -568,20 +568,26 @@ def create_sale(data:SaleIn,user:User=Depends(current_user),db:Session=Depends(g
     branch_ids={product.branch_id for product,item in lines}
     if len(branch_ids)!=1: raise HTTPException(status_code=400,detail="A sale cannot contain products from different branches")
     if data.discount>subtotal: raise HTTPException(status_code=400,detail="Discount cannot exceed subtotal")
-    sale_branch_id=next(iter(branch_ids))
-    sale=Sale(receipt_no=f"INV-B{sale_branch_id}-{datetime.utcnow():%Y%m%d-%H%M%S%f}",user_id=user.id,customer_id=data.customer_id,branch_id=sale_branch_id,subtotal=subtotal,discount=data.discount,total=subtotal-data.discount,payment_method=data.payment_method)
+    sale_branch_id=next(iter(branch_ids));customer=None
+    if data.customer_id:
+        customer=db.get(Customer,data.customer_id)
+        if not customer:raise HTTPException(status_code=400,detail="Selected customer was not found")
+    elif data.customer_name.strip():
+        customer_name=data.customer_name.strip()
+        customer=db.scalar(select(Customer).where(func.lower(Customer.name)==customer_name.lower()).limit(1))
+        if not customer:customer=Customer(name=customer_name);db.add(customer);db.flush()
+    sale=Sale(receipt_no=f"INV-B{sale_branch_id}-{datetime.utcnow():%Y%m%d-%H%M%S%f}",user_id=user.id,customer_id=customer.id if customer else None,branch_id=sale_branch_id,subtotal=subtotal,discount=data.discount,total=subtotal-data.discount,payment_method=data.payment_method)
     db.add(sale);db.flush()
     for product,item in lines:
         product.stock-=item.quantity;db.add(SaleItem(sale_id=sale.id,product_id=product.id,quantity=item.quantity,unit_price=product.selling_price,unit_cost=product.cost_price))
     branch=db.get(Branch,sale.branch_id)
-    customer=db.get(Customer,data.customer_id) if data.customer_id else None
     queue_sync(db,"sale.completed",str(sale.id),sale.branch_id,user.id,{"sale_id":sale.id,"invoice_no":sale.receipt_no,"branch":branch.name if branch else "Unassigned","customer":customer.name if customer else "Walk-in customer","user":user.name,"role":user.role,"subtotal":sale.subtotal,"discount":sale.discount,"total":sale.total,"payment_method":sale.payment_method,"created_at":sale.created_at.isoformat(),"items":[{"product_id":product.id,"sku":product.sku,"name":product.name,"quantity":item.quantity,"unit_price":product.selling_price,"stock_after":product.stock} for product,item in lines]})
     audit(db,user.id,"sale_completed",f"{sale.receipt_no} total {sale.total}");db.commit();db.refresh(sale)
     return {"id":sale.id,"receipt_no":sale.receipt_no,"total":sale.total,"created_at":sale.created_at}
 @app.get("/api/sales")
-def list_sales(start_date:str|None=None,end_date:str|None=None,db:Session=Depends(get_db),user:User=Depends(current_user)):
+def list_sales(start_date:str|None=None,end_date:str|None=None,own:bool=False,db:Session=Depends(get_db),user:User=Depends(current_user)):
     stmt=select(Sale,User.name,User.role,Customer.name,Branch.name).join(User,Sale.user_id==User.id).outerjoin(Customer,Sale.customer_id==Customer.id).outerjoin(Branch,Sale.branch_id==Branch.id)
-    if user.role=="manager": stmt=stmt.where(Sale.branch_id==user.branch_id)
+    if user.role=="manager": stmt=stmt.where(Sale.user_id==user.id if own else Sale.branch_id==user.branch_id)
     elif user.role=="sales": stmt=stmt.where(Sale.user_id==user.id)
     if start_date: stmt=stmt.where(func.date(Sale.created_at)>=start_date)
     if end_date: stmt=stmt.where(func.date(Sale.created_at)<=end_date)
@@ -597,19 +603,20 @@ def sale_detail(sale_id:int,db:Session=Depends(get_db),user:User=Depends(current
     rep=db.get(User,sale.user_id);customer=db.get(Customer,sale.customer_id) if sale.customer_id else None
     return {"id":sale.id,"receipt_no":sale.receipt_no,"subtotal":sale.subtotal,"discount":sale.discount,"total":sale.total,"payment_method":sale.payment_method,"created_at":sale.created_at,"customer":customer.name if customer else "Walk-in customer","sales_rep":rep.name if rep else "Unknown","items":[{"name":name,"quantity":item.quantity,"unit_price":item.unit_price} for item,name in rows]}
 @app.post("/api/stock-adjustments",status_code=201)
-def adjust(data:AdjustmentIn,owner:User=Depends(admin),db:Session=Depends(get_db)):
+def adjust(data:AdjustmentIn,owner:User=Depends(current_user),db:Session=Depends(get_db)):
     product=db.scalar(select(Product).where(Product.id==data.product_id).with_for_update())
-    if not product or (owner.role=="manager" and product.branch_id!=owner.branch_id) or product.stock+data.quantity_change<0: raise HTTPException(status_code=400,detail="Invalid stock adjustment")
+    if not product or (owner.role!="admin" and product.branch_id!=owner.branch_id) or product.stock+data.quantity_change<0: raise HTTPException(status_code=400,detail="Invalid stock adjustment")
     product.stock+=data.quantity_change;row=StockAdjustment(**data.model_dump(),user_id=owner.id);db.add(row);db.flush();branch=db.get(Branch,product.branch_id);queue_sync(db,"stock.adjusted",str(row.id),product.branch_id,owner.id,{"adjustment_id":row.id,"sku":product.sku,"name":product.name,"branch":branch.name if branch else "Unassigned","quantity_change":data.quantity_change,"stock_after":product.stock,"reason":data.reason,"user":owner.name,"created_at":row.created_at.isoformat()});audit(db,owner.id,"stock_adjusted",f"{product.sku}: {data.quantity_change:+d}");db.commit();return {"ok":True,"id":row.id,"new_stock":product.stock}
 @app.post("/api/stock-adjustments/{adjustment_id}/photo")
-async def upload_adjustment_photo(adjustment_id:int,photo:UploadFile=File(...),owner:User=Depends(admin),db:Session=Depends(get_db)):
+async def upload_adjustment_photo(adjustment_id:int,photo:UploadFile=File(...),owner:User=Depends(current_user),db:Session=Depends(get_db)):
     row=db.get(StockAdjustment,adjustment_id)
-    if not row: raise HTTPException(status_code=404,detail="Stock adjustment not found")
+    product=db.get(Product,row.product_id) if row else None
+    if not row or not product or (owner.role!="admin" and product.branch_id!=owner.branch_id): raise HTTPException(status_code=404,detail="Stock adjustment not found")
     row.photo_url=await save_image(photo,f"adjustment-{adjustment_id}");audit(db,owner.id,"adjustment_photo_added",str(adjustment_id));db.commit();return {"photo_url":row.photo_url}
 @app.get("/api/stock-adjustments")
-def list_adjustments(user:User=Depends(manager_or_admin),db:Session=Depends(get_db)):
+def list_adjustments(user:User=Depends(current_user),db:Session=Depends(get_db)):
     stmt=select(StockAdjustment,Product.name,User.name).join(Product,StockAdjustment.product_id==Product.id).join(User,StockAdjustment.user_id==User.id)
-    if user.role=="manager": stmt=stmt.where(Product.branch_id==user.branch_id)
+    if user.role!="admin": stmt=stmt.where(Product.branch_id==user.branch_id)
     rows=db.execute(stmt.order_by(StockAdjustment.created_at.desc()).limit(200)).all()
     return [{"id":a.id,"product":product,"user":user,"quantity_change":a.quantity_change,"reason":a.reason,"note":a.note,"photo_url":a.photo_url,"created_at":a.created_at} for a,product,user in rows]
 @app.get("/api/customers")
@@ -817,9 +824,9 @@ def install_update(tasks:BackgroundTasks,_:User=Depends(current_user)):
         return {"ok":True,"message":"The verified update installer is starting. Approve the Windows prompt if it appears."}
     except Exception as exc:raise HTTPException(status_code=503,detail=f"The update could not be installed: {exc}") from exc
 @app.get("/api/reports/range")
-def range_report(start_date:str,end_date:str,owner:User=Depends(admin),db:Session=Depends(get_db)):
+def range_report(start_date:str,end_date:str,own:bool=False,owner:User=Depends(manager_or_admin),db:Session=Depends(get_db)):
     stmt=select(Sale).where(func.date(Sale.created_at)>=start_date,func.date(Sale.created_at)<=end_date)
-    if owner.role=="manager": stmt=stmt.where(Sale.branch_id==owner.branch_id)
+    if owner.role=="manager": stmt=stmt.where(Sale.user_id==owner.id if own else Sale.branch_id==owner.branch_id)
     sales=db.scalars(stmt).all()
     ids=[s.id for s in sales]
     items=db.scalars(select(SaleItem).where(SaleItem.sale_id.in_(ids))).all() if ids else []
