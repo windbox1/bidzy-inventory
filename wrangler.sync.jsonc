@@ -4,11 +4,11 @@
   "main": "sync-worker/index.ts",
   "compatibility_date": "2026-08-01",
   "vars": {
-    "APP_VERSION": "2.5.8",
-    "UPDATE_X64_URL": "https://github.com/windbox1/bidzy-inventory-downloads/releases/download/v2.5.8/BidzyInventory-Setup-x64.exe",
-    "UPDATE_X64_SHA256": "ff4c3dcafda7082a8a5d6a911d8627b72401bd19bdf27135bb6db9735ecf3107",
-    "UPDATE_X86_URL": "https://github.com/windbox1/bidzy-inventory-downloads/releases/download/v2.5.8/BidzyInventory-Setup-x86.exe",
-    "UPDATE_X86_SHA256": "78762dab4344a431bf862987e8682b27d982028276201cf3f2e98a7e216afee0"
+    "APP_VERSION": "2.5.9",
+    "UPDATE_X64_URL": "https://github.com/windbox1/bidzy-inventory-downloads/releases/download/v2.5.9/BidzyInventory-Setup-x64.exe",
+    "UPDATE_X64_SHA256": "f01e96c8f5ff1a86638f72f75f6edb3798b02679a9c887e9c6fc36b1bff7d034",
+    "UPDATE_X86_URL": "https://github.com/windbox1/bidzy-inventory-downloads/releases/download/v2.5.9/BidzyInventory-Setup-x86.exe",
+    "UPDATE_X86_SHA256": "b19431e5f7c8fcf3e8f17f0b0b7895530e43401eba52b55fcd42f92c54f67b56"
   },
   "d1_databases": [
     {
