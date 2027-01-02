@@ -29,6 +29,7 @@ import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
 import * as XLSX from "xlsx";
 import "./styles.css";
+import { NewYearGreeting } from "./NewYearGreeting";
 
 type Page =
   | "Dashboard"
@@ -3641,4 +3642,9 @@ function installCheckoutGuard() {
   );
 }
 installCheckoutGuard();
-createRoot(document.getElementById("root")!).render(<App />);
+createRoot(document.getElementById("root")!).render(
+  <>
+    <App />
+    <NewYearGreeting />
+  </>,
+);

@@ -65,3 +65,8 @@ and save the filtered sales report as a PDF. Point of Sale now accepts a typed
 customer name for the invoice when no saved customer is selected. Sales
 representatives can record stock adjustments for products in their assigned
 branch. Every adjustment remains linked to the staff account and audit trail.
+
+VERSION 2.5.9 - NEW YEAR GREETING
+This update adds a five-second Happy New Year greeting once per app session
+through January 25, 2027 (Lagos time). Existing local records and business
+functionality are unchanged.

@@ -1,0 +1,43 @@
+/* Seasonal notice is non-modal, scoped to its own class, and has no backdrop. */
+.ny2027 {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 2000;
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  width: min(570px, calc(100vw - 32px));
+  padding: 24px 45px 24px 24px;
+  overflow: hidden;
+  color: #fff;
+  background: radial-gradient(ellipse at 4% 20%, #1b50a4 0%, transparent 65%), #071a42;
+  border: 1px solid #3963ae;
+  border-radius: 16px;
+  box-shadow: 0 14px 40px #03112f55;
+  isolation: isolate;
+}
+.ny2027-decoration {
+  flex: 0 0 94px;
+  display: flex;
+  flex-direction: column;
+  line-height: .84;
+  font: 800 50px/.84 Manrope, "DM Sans", sans-serif;
+  letter-spacing: -5px;
+  font-variant-numeric: tabular-nums;
+  color: #d9eaff;
+}
+.ny2027-decoration span:last-child { color: #76baff; }
+.ny2027-copy { min-width: 0; }
+.ny2027-copy small { display: block; font-size: 10px; font-weight: 700; color: #9dc6ff; letter-spacing: 1.2px; }
+.ny2027-copy h2 { margin: 8px 0; font: 800 26px/1.12 Manrope, "DM Sans", sans-serif; color: #fff; }
+.ny2027-copy p { margin: 0 0 10px; line-height: 1.45; font-size: 13px; color: #dce8ff; }
+.ny2027-copy strong { display: block; font-size: 11px; line-height: 1.4; color: #9dc6ff; }
+.ny2027-close { position: absolute; top: 12px; right: 12px; border: none; display: grid; place-items: center; background: #ffffff16; color: white; border-radius: 7px; width: 32px; height: 32px; cursor: pointer; }
+.ny2027-close:hover, .ny2027-close:focus-visible { background: #ffffff30; outline: 2px solid #9dc6ff; }
+@media (max-width: 480px) {
+  .ny2027 { right: 16px; bottom: 16px; gap: 15px; padding: 19px 40px 19px 16px; }
+  .ny2027-decoration { flex-basis: 64px; font-size: 35px; letter-spacing: -3px; }
+  .ny2027-copy h2 { font-size: 21px; }
+}
+@media print { .ny2027 { display: none !important; } }
