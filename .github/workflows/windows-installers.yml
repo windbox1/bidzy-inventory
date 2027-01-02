@@ -1,63 +1,79 @@
-name: Build Windows installers
-
-on:
-  workflow_dispatch:
-  push:
-    branches: [main]
-
+name: Verify isolated Bidzy upgrade
+on: workflow_dispatch
+permissions:
+  contents: read
+  actions: read
 jobs:
-  windows:
+  isolated-upgrade:
     strategy:
       matrix:
         architecture: [x64, x86]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          architecture: ${{ matrix.architecture }}
-      - name: Build web application
-        run: npm ci; npm run build
-      - name: Install Python build dependencies
-        shell: pwsh
-        run: |
-          if ('${{ matrix.architecture }}' -eq 'x86') {
-            python -m pip install fastapi pydantic python-jose bcrypt python-multipart uvicorn pywebview pyinstaller
-            python -m pip install --no-deps "sqlalchemy>=2.0.43,<3"
-          } else {
-            python -m pip install -r requirements.txt pyinstaller
-          }
-      - name: Build desktop executable
-        shell: pwsh
-        run: |
-          python -m PyInstaller --noconfirm --clean desktop.spec
-          if ('${{ matrix.architecture }}' -eq 'x86') {
-            New-Item -ItemType Directory -Force dist-desktop-x86 | Out-Null
-            Copy-Item dist\BidzyInventory.exe dist-desktop-x86\BidzyInventory.exe
-          }
-      - name: Install Inno Setup
-        run: choco install innosetup --no-progress -y
-      - name: Download and verify Microsoft WebView2 prerequisite
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force prerequisites | Out-Null
-          Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile prerequisites\MicrosoftEdgeWebview2Setup.exe
-          $signature = Get-AuthenticodeSignature prerequisites\MicrosoftEdgeWebview2Setup.exe
-          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {
-            throw 'The downloaded WebView2 installer does not have a valid Microsoft signature.'
-          }
-      - name: Compile installer
-        shell: pwsh
-        run: |
-          $script = if ('${{ matrix.architecture }}' -eq 'x86') { 'installer\BidzyInventory-x86.iss' } else { 'installer\BidzyInventory-x64.iss' }
-          & 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' $script
-      - uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: BidzyInventory-Setup-${{ matrix.architecture }}
-          path: installer-output/*.exe
-          if-no-files-found: error
+          run-id: 53292490153
+          github-token: ${{ github.token }}
+          path: candidate
+      - name: Download and verify original official 2.5.8 installer
+        shell: pwsh
+        run: |
+          $arch = '${{ matrix.architecture }}'
+          $expected = if ($arch -eq 'x64') { 'FF4C3DCAFDA7082A8A5D6A911D8627B72401BD19BDF27135BB6DB9735ECF3107' } else { '78762DAB4344A431BF862987E8682B27D982028276201CF3F2E98A7E216AFEE0' }
+          $prior = Join-Path $env:RUNNER_TEMP "BidzyInventory-Setup-2.5.8-$arch.exe"
+          Invoke-WebRequest -Uri "https://github.com/windbox1/bidzy-inventory-downloads/releases/download/v2.5.8/BidzyInventory-Setup-$arch.exe" -OutFile $prior
+          if ((Get-FileHash -LiteralPath $prior -Algorithm SHA256).Hash -ne $expected) { throw 'Prior installer hash mismatch' }
+      - name: Install baseline and candidate in disposable runner; verify data and architecture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $arch = '${{ matrix.architecture }}'
+          $prior = Join-Path $env:RUNNER_TEMP "BidzyInventory-Setup-2.5.8-$arch.exe"
+          $candidate = Join-Path $PWD "candidate\BidzyInventory-Setup-$arch.exe"
+          if (!(Test-Path -LiteralPath $candidate)) { throw 'Wrong candidate artifact' }
+          $target = Join-Path $env:RUNNER_TEMP "BidzyUpgradeTest-$arch"
+          $app = Join-Path $target 'BidzyInventory.exe'
+          $data = Join-Path $env:RUNNER_TEMP 'SyntheticLocalAppData\BidzyInventory'
+          New-Item -ItemType Directory -Force $data | Out-Null
+          $env:LOCALAPPDATA = Split-Path -Parent $data
+          $env:BIDZY_DATA_DIR = $data
+          $env:CLOUD_SYNC_URL = 'http://127.0.0.1:9'
+          $env:DATA = $data
+          $db = Join-Path $data 'novastock.db'
+          python -c "import os,sqlite3; db=sqlite3.connect(os.path.join(os.environ['DATA'],'novastock.db')); db.execute('CREATE TABLE synthetic_inventory (name TEXT, qty INTEGER)'); db.execute('INSERT INTO synthetic_inventory VALUES (?,?)',('demo-item',7)); db.commit(); db.close()"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create synthetic data' }
+          $device = Join-Path $data 'device-id.txt'
+          Set-Content -LiteralPath $device -Value 'SYNTHETIC-TEST-DEVICE'
+          $dbBefore=(Get-FileHash -LiteralPath $db).Hash
+          $deviceBefore=(Get-FileHash -LiteralPath $device).Hash
+          $appId=if($arch -eq 'x64'){'{6A74C880-76B4-4C11-92A7-D0408DBB8A2E}_is1'}else{'{B8D680E4-08B0-407F-98D7-85B390E562A4}_is1'}
+          $regRoot=if($arch -eq 'x64'){'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'}else{'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'}
+          $reg = Join-Path $regRoot $appId
+          function Install-Test([string]$path, [string]$version) {
+            $log = Join-Path $env:RUNNER_TEMP "Bidzy-$version-$arch.log"
+            $args = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$target`"",'/TASKS=','/CLOSEAPPLICATIONS',"/LOG=`"$log`"")
+            $p=Start-Process -FilePath $path -ArgumentList $args -PassThru -Wait
+            if($p.ExitCode -ne 0){ throw "Installer $version exited $($p.ExitCode)" }
+            if(!(Test-Path -LiteralPath $app)){throw "Installed binary missing for $version"}
+            if((Get-ItemProperty -LiteralPath $reg).DisplayVersion -ne $version){throw "Installed version registry mismatch $version"}
+            $bytes=[System.IO.File]::ReadAllBytes($app);$pe=[BitConverter]::ToInt32($bytes,0x3c);$machine=[BitConverter]::ToUInt16($bytes,$pe+4)
+            $expectedMachine=if($arch -eq 'x64'){0x8664}else{0x14c}
+            if($machine -ne $expectedMachine){throw "Wrong installed executable architecture $machine"}
+            if((Get-FileHash -LiteralPath $db).Hash -ne $dbBefore){throw 'Synthetic DB changed'}
+            if((Get-FileHash -LiteralPath $device).Hash -ne $deviceBefore){throw 'Synthetic device ID changed'}
+            Write-Output "PASS $version $arch installed, architecture and data verified; no app launch"
+          }
+          Write-Output "Candidate hash: $((Get-FileHash -LiteralPath $candidate).Hash)"
+          Write-Output "Candidate Authenticode: $((Get-AuthenticodeSignature -LiteralPath $candidate).Status)"
+          Install-Test $prior '2.5.8'
+          $priorAppHash=(Get-FileHash -LiteralPath $app).Hash
+          Install-Test $candidate '2.5.9'
+          if((Get-FileHash -LiteralPath $app).Hash -eq $priorAppHash){throw 'Executable was not replaced'}
+          python -c "import os,sqlite3; db=sqlite3.connect(os.path.join(os.environ['DATA'],'novastock.db')); assert db.execute('SELECT * FROM synthetic_inventory').fetchall()==[('demo-item',7)]; db.close()"
+          if($LASTEXITCODE -ne 0){throw 'Synthetic data query failed'}
+          Write-Output 'PASS: actual 2.5.8 to 2.5.9 installer upgrade and synthetic record survived'
